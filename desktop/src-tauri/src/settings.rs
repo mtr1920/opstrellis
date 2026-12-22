@@ -241,7 +241,7 @@ impl Default for Settings {
                 enabled: false,
                 provider: "openai".into(),
                 base_url: None,
-                model: "gpt-4o-mini".into(),
+                model: "gpt-6-luna".into(),
                 local_rewrite: None,
             },
             cleanup: Cleanup { remove_fillers: true, voice_commands: true, auto_learn: false, tech_terms: true, term_packs: Vec::new() },
@@ -273,6 +273,31 @@ impl Default for Settings {
     }
 }
 
+const OPENAI: &str = "https://api.openai.com/v1";
+
+/// Models their provider has shut down or will by February 2027, and its own replacement: (address, old, new).
+/// Another server may still run a model of the same name.
+const RETIRED_LLM: &[(&str, &str, &str)] = &[
+    (OPENAI, "gpt-4o-mini", "gpt-6-luna"),
+    ("https://api.groq.com/openai/v1", "llama-3.1-8b-instant", "openai/gpt-oss-20b"),
+    ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "openai/gpt-oss-120b"),
+    ("https://api.together.ai/v1", "Qwen/Qwen3.8-Flash", "zai-org/GLM-5.3-Flash"),
+];
+
+fn retired_stt(e: &SttEntry) -> Option<&'static str> {
+    match (e.provider, e.model.as_str()) {
+        (ProviderKind::Openai, "gpt-4o-transcribe" | "gpt-4o-mini-transcribe" | "whisper-1") if at(e.base_url.as_deref(), OPENAI) => Some("gpt-transcribe"),
+        (ProviderKind::Assemblyai, "nano") => Some("universal-2"),
+        (ProviderKind::Assemblyai, "best" | "universal" | "universal-streaming" | "universal-streaming-english" | "universal-streaming-multilingual") => Some("assemblyai-stt-3-7"),
+        _ => None,
+    }
+}
+
+/// Whether requests go to `url`; no address means OpenAI's.
+fn at(base_url: Option<&str>, url: &str) -> bool {
+    base_url.map(str::trim).filter(|b| !b.is_empty()).unwrap_or(OPENAI).trim_end_matches('/') == url
+}
+
 impl Settings {
     pub fn load(path: &PathBuf) -> Settings {
         let Ok(text) = std::fs::read_to_string(path) else { return Settings::default() };
@@ -286,9 +311,19 @@ impl Settings {
         s
     }
 
-    /// v0.4: AI chats got their own style category; it starts as "other" was, which used to cover
-    /// them. Runs once: afterwards `styles` has an "ai" entry.
     fn migrate(&mut self) {
+        if self.llm.provider == "openai" {
+            if let Some((_, _, new)) = RETIRED_LLM.iter().find(|(url, old, _)| *old == self.llm.model && at(self.llm.base_url.as_deref(), url)) {
+                self.llm.model = new.to_string();
+            }
+        }
+        for e in &mut self.stt_chain {
+            if let Some(new) = retired_stt(e) {
+                e.model = new.into();
+            }
+        }
+        // v0.4: AI chats got their own style category; it starts as "other" was, which used to cover
+        // them. Runs once: afterwards `styles` has an "ai" entry.
         if !self.styles.contains_key("ai") {
             let tone = self.tone("other").to_string();
             self.styles.insert("ai".into(), tone);
@@ -349,6 +384,25 @@ mod tests {
         assert_eq!(s.insertion.paste_delay_ms, Settings::default().insertion.paste_delay_ms);
         assert_eq!(s.stt_chain.len(), 1);
         assert_eq!(s.stt_chain[0].provider, ProviderKind::Deepgram);
+    }
+
+    #[test]
+    fn retired_models_are_replaced_only_at_their_provider() {
+        let migrated = |json: &str| {
+            let mut s: Settings = serde_json::from_str(json).unwrap();
+            s.migrate();
+            (s.llm.model, s.stt_chain.into_iter().map(|e| e.model).collect::<Vec<_>>())
+        };
+        let (llm, stt) = migrated(
+            r#"{ "llm": { "enabled": true, "provider": "openai", "model": "gpt-4o-mini" }, "sttChain": [
+                { "id": "a", "provider": "openai", "model": "whisper-1" },
+                { "id": "b", "provider": "openai", "model": "whisper-1", "baseUrl": "http://localhost:8000/v1" },
+                { "id": "c", "provider": "assemblyai", "model": "universal-streaming" }] }"#,
+        );
+        assert_eq!((llm.as_str(), stt), ("gpt-6-luna", vec!["gpt-transcribe".into(), "whisper-1".into(), "assemblyai-stt-3-7".into()]));
+        let llm = |base: &str| migrated(&format!(r#"{{ "llm": {{ "enabled": true, "provider": "openai", "model": "llama-3.1-8b-instant", "baseUrl": "{base}" }} }}"#)).0;
+        assert_eq!(llm("https://api.groq.com/openai/v1/"), "openai/gpt-oss-20b");
+        assert_eq!(llm("http://localhost:11434/v1"), "llama-3.1-8b-instant");
     }
 
     #[test]

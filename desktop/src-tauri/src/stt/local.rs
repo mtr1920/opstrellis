@@ -44,9 +44,8 @@ pub struct ModelInfo {
     /// Where the `<archive>.tar.bz2` is hosted, when not on sherpa-onnx's GitHub releases.
     pub host: Option<&'static str>,
     family: Family,
-    /// SHA-256 of the archive, from GitHub's release asset digest. None: GitHub has no digest for
-    /// that (older) upload, so it can't be checked.
-    sha256: Option<&'static str>,
+    /// SHA-256 of the archive: GitHub's release asset digest, or for older uploads the release's checksum.txt.
+    sha256: &'static str,
 }
 
 const NONE: &[&str] = &[];
@@ -94,36 +93,37 @@ const RELEASES: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/
 /// NVIDIA ones (e.g. Portuguese FastConformer) are non-commercial and must not be added.
 pub const MODELS: &[ModelInfo] = &[
     // English
-    ModelInfo { id: "moonshine-tiny-en", name: "Moonshine Tiny", archive: "sherpa-onnx-moonshine-tiny-en-int8", size_mb: 103, languages: "English", description: "Fastest. Good for short English dictation on any CPU.", langs: EN, recommended: NONE, host: None, family: Family::Moonshine, sha256: None },
-    ModelInfo { id: "moonshine-base-en", name: "Moonshine Base", archive: "sherpa-onnx-moonshine-base-en-int8", size_mb: 251, languages: "English", description: "More accurate English, still faster than real time on laptops.", langs: EN, recommended: NONE, host: None, family: Family::Moonshine, sha256: None },
-    ModelInfo { id: "parakeet-110m-en", name: "Parakeet TDT 110M", archive: "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8", size_mb: 108, languages: "English", description: "Small, very fast English with punctuation and capitalization.", langs: EN, recommended: NONE, host: None, family: Family::NemoTransducer, sha256: Some("f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b") },
-    ModelInfo { id: "parakeet-v2-en", name: "Parakeet TDT 0.6B v2", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", size_mb: 482, languages: "English", description: "Very accurate English with punctuation and capitalization.", langs: EN, recommended: NONE, host: None, family: Family::NemoTransducer, sha256: Some("6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714") },
-    ModelInfo { id: "parakeet-unified-en", name: "Parakeet Unified 0.6B", archive: "sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming", size_mb: 501, languages: "English", description: "Newest NVIDIA English model (2026): best English accuracy, with punctuation and capitalization.", langs: EN, recommended: EN, host: None, family: Family::NemoTransducer, sha256: Some("99f63605b3a85a54c250c0869670a687b7d6598a47bf2421515e1f839a76e150") },
-    ModelInfo { id: "distil-whisper-v3.5", name: "Distil-Whisper Large v3.5", archive: "sherpa-onnx-whisper-distil-large-v3.5", size_mb: 528, languages: "English", description: "Whisper Large accuracy on English at a fraction of the cost; robust to accents and noise.", langs: EN, recommended: NONE, host: None, family: Family::Whisper("distil-large-v3.5"), sha256: Some("ec874c7346d24ef8063e05430ede616d66d80a410360283099d0bdf659187b1d") },
-    ModelInfo { id: "canary-180m", name: "Canary 180M Flash", archive: "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8", size_mb: 153, languages: "English, German, Spanish, French", description: "Small NVIDIA model with punctuation. Set your spoken language; it uses English otherwise.", langs: CANARY, recommended: NONE, host: None, family: Family::Canary, sha256: Some("7a38ed8b13f014ad632b09ff8d22e0c6f1359dd046af9235d281dfae841b9ab9") },
-    ModelInfo { id: "cohere-transcribe", name: "Cohere Transcribe 2B", archive: "sherpa-onnx-cohere-transcribe-14-lang-int8-2026-04-01", size_mb: 1699, languages: "14 languages", description: "Top of the 2026 Open ASR leaderboard. Large and slow on CPU; set your spoken language (English otherwise).", langs: COHERE, recommended: NONE, host: None, family: Family::Cohere, sha256: Some("bd582588d50685a795dcd2807ab77e11361b8312d96c53884682def45ab4206d") },
+    ModelInfo { id: "moonshine-tiny-en", name: "Moonshine Tiny", archive: "sherpa-onnx-moonshine-tiny-en-int8", size_mb: 103, languages: "English", description: "Fastest. Good for short English dictation on any CPU.", langs: EN, recommended: NONE, host: None, family: Family::Moonshine, sha256: "d5fe6ec4334fef36255b2a4010412cad4c007e33103fec62fb5d17cad88086f2" },
+    ModelInfo { id: "moonshine-base-en", name: "Moonshine Base", archive: "sherpa-onnx-moonshine-base-en-int8", size_mb: 251, languages: "English", description: "More accurate English, still faster than real time on laptops.", langs: EN, recommended: NONE, host: None, family: Family::Moonshine, sha256: "21870cecaa2e44e4e2bf63e02d1072bed183ccd10284871353bd9d24dad14e5e" },
+    ModelInfo { id: "parakeet-110m-en", name: "Parakeet TDT 110M", archive: "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8", size_mb: 108, languages: "English", description: "Small, very fast English with punctuation and capitalization.", langs: EN, recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b" },
+    ModelInfo { id: "parakeet-v2-en", name: "Parakeet TDT 0.6B v2", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", size_mb: 482, languages: "English", description: "Very accurate English with punctuation and capitalization.", langs: EN, recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714" },
+    ModelInfo { id: "parakeet-unified-en", name: "Parakeet Unified 0.6B", archive: "sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming", size_mb: 501, languages: "English", description: "NVIDIA's 2026 English model: very accurate, with punctuation and capitalization.", langs: EN, recommended: EN, host: None, family: Family::NemoTransducer, sha256: "99f63605b3a85a54c250c0869670a687b7d6598a47bf2421515e1f839a76e150" },
+    ModelInfo { id: "distil-whisper-v3.5", name: "Distil-Whisper Large v3.5", archive: "sherpa-onnx-whisper-distil-large-v3.5", size_mb: 528, languages: "English", description: "Whisper Large accuracy on English at a fraction of the cost; robust to accents and noise.", langs: EN, recommended: NONE, host: None, family: Family::Whisper("distil-large-v3.5"), sha256: "ec874c7346d24ef8063e05430ede616d66d80a410360283099d0bdf659187b1d" },
+    ModelInfo { id: "canary-180m", name: "Canary 180M Flash", archive: "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8", size_mb: 153, languages: "English, German, Spanish, French", description: "Small NVIDIA model with punctuation. Set your spoken language; it uses English otherwise.", langs: CANARY, recommended: NONE, host: None, family: Family::Canary, sha256: "7a38ed8b13f014ad632b09ff8d22e0c6f1359dd046af9235d281dfae841b9ab9" },
+    ModelInfo { id: "cohere-transcribe", name: "Cohere Transcribe 2B", archive: "sherpa-onnx-cohere-transcribe-14-lang-int8-2026-04-01", size_mb: 1699, languages: "14 languages", description: "Very accurate. Large and slow on CPU; set your spoken language (English otherwise).", langs: COHERE, recommended: NONE, host: None, family: Family::Cohere, sha256: "bd582588d50685a795dcd2807ab77e11361b8312d96c53884682def45ab4206d" },
     // European
-    ModelInfo { id: "parakeet-v3", name: "Parakeet TDT 0.6B v3", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", size_mb: 487, languages: "25 European languages", description: "Multilingual European model with automatic language detection.", langs: EUROPEAN, recommended: NONE, host: None, family: Family::NemoTransducer, sha256: Some("1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9") },
-    ModelInfo { id: "parakeet-ultra", name: "Parakeet Ultra 0.6B", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8", size_mb: 487, languages: "25 European languages", description: "Moondream's retrained Parakeet v3 (2026): more accurate than v3 in every language tested.", langs: EUROPEAN, recommended: EUROPEAN_NOT_EN_RU, host: None, family: Family::NemoTransducer, sha256: Some("d216b71d7f628b3f2f2a20ee7ead39ff0b075984959eb4bf6ddf8dc8da737c09") },
-    ModelInfo { id: "fastconformer-de", name: "FastConformer German", archive: "sherpa-onnx-nemo-transducer-stt_de_fastconformer_hybrid_large_pc-int8", size_mb: 108, languages: "German", description: "Small dedicated German model with punctuation.", langs: &["de"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: Some("73b3cce9f94a19fc04bc54b55abd576b622e3925a84ddd554a95e5984bc11677") },
-    ModelInfo { id: "fastconformer-es", name: "FastConformer Spanish", archive: "sherpa-onnx-nemo-fast-conformer-transducer-es-1424-int8", size_mb: 107, languages: "Spanish", description: "Small dedicated Spanish model.", langs: &["es"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: Some("d6d29ffd560c366da1b177b71e79d8733a9a9910dd1ace282d9bfae94e056210") },
-    ModelInfo { id: "gigaam-v3-ru", name: "GigaAM v3", archive: "sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16", size_mb: 170, languages: "Russian", description: "Sber's Russian model with punctuation; preferred over Whisper Large v3 in blind tests.", langs: &["ru"], recommended: &["ru"], host: None, family: Family::NemoTransducer, sha256: Some("f9620a0099019c6afcee26525ef9ed3297fa50dd5691c1902af0c948fc1a470b") },
+    ModelInfo { id: "parakeet-v3", name: "Parakeet TDT 0.6B v3", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", size_mb: 488, languages: "25 European languages", description: "Multilingual European model with automatic language detection.", langs: EUROPEAN, recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1" },
+    ModelInfo { id: "parakeet-ultra", name: "Parakeet Ultra 0.6B", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8", size_mb: 487, languages: "25 European languages", description: "Moondream's retrained Parakeet v3 (2026): more accurate than v3 in every language tested.", langs: EUROPEAN, recommended: EUROPEAN_NOT_EN_RU, host: None, family: Family::NemoTransducer, sha256: "d216b71d7f628b3f2f2a20ee7ead39ff0b075984959eb4bf6ddf8dc8da737c09" },
+    ModelInfo { id: "fastconformer-de", name: "FastConformer German", archive: "sherpa-onnx-nemo-transducer-stt_de_fastconformer_hybrid_large_pc-int8", size_mb: 108, languages: "German", description: "Small dedicated German model with punctuation.", langs: &["de"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "73b3cce9f94a19fc04bc54b55abd576b622e3925a84ddd554a95e5984bc11677" },
+    ModelInfo { id: "fastconformer-es", name: "FastConformer Spanish", archive: "sherpa-onnx-nemo-fast-conformer-transducer-es-1424-int8", size_mb: 107, languages: "Spanish", description: "Small dedicated Spanish model.", langs: &["es"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "d6d29ffd560c366da1b177b71e79d8733a9a9910dd1ace282d9bfae94e056210" },
+    ModelInfo { id: "gigaam-v3-ru", name: "GigaAM v3", archive: "sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16", size_mb: 170, languages: "Russian", description: "Sber's Russian model with punctuation; preferred over Whisper Large v3 in blind tests.", langs: &["ru"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "f9620a0099019c6afcee26525ef9ed3297fa50dd5691c1902af0c948fc1a470b" },
+    ModelInfo { id: "gigaam-v4-ru", name: "GigaAM v4", archive: "sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28", size_mb: 167, languages: "Russian, English", description: "Sber's late-2026 Russian model with punctuation: fewer mistakes than v3, and it keeps English words.", langs: &["ru", "en"], recommended: &["ru"], host: None, family: Family::NemoTransducer, sha256: "e4221f872c942dd8b552df3c855eb7a7a01ab11893a0aceae7578bef2b5b2b23" },
     // Many languages
-    ModelInfo { id: "whisper-tiny", name: "Whisper Tiny", archive: "sherpa-onnx-whisper-tiny", size_mb: 116, languages: "99 languages", description: "Smallest multilingual Whisper: a quick way to try any language.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("tiny"), sha256: None },
-    ModelInfo { id: "whisper-base", name: "Whisper Base", archive: "sherpa-onnx-whisper-base", size_mb: 208, languages: "99 languages", description: "Multilingual Whisper, small and quick.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("base"), sha256: None },
-    ModelInfo { id: "whisper-small", name: "Whisper Small", archive: "sherpa-onnx-whisper-small", size_mb: 639, languages: "99 languages", description: "Multilingual Whisper with better accuracy.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("small"), sha256: None },
-    ModelInfo { id: "whisper-turbo", name: "Whisper Large v3 Turbo", archive: "sherpa-onnx-whisper-turbo", size_mb: 564, languages: "99 languages", description: "Best speed-to-accuracy of the Whisper models; needs a fast CPU.", langs: WHISPER, recommended: TURBO_PICKS, host: None, family: Family::Whisper("turbo"), sha256: None },
-    ModelInfo { id: "whisper-large-v3", name: "Whisper Large v3", archive: "sherpa-onnx-whisper-large-v3", size_mb: 1068, languages: "99 languages", description: "The most accurate Whisper, and the slowest: best on a fast desktop CPU.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("large-v3"), sha256: None },
-    ModelInfo { id: "qwen3-asr", name: "Qwen3-ASR 0.6B", archive: "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", size_mb: 878, languages: "30 languages", description: "Alibaba's 2026 model: detects the language and adds punctuation. Slower on CPU.", langs: QWEN3, recommended: &["hi", "zh"], host: None, family: Family::Qwen3, sha256: Some("393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96") },
-    ModelInfo { id: "omnilingual-300m", name: "Omnilingual ASR 300M", archive: "sherpa-onnx-omnilingual-asr-1600-languages-300M-ctc-v2-int8-2026-02-05", size_mb: 292, languages: "1,600+ languages", description: "Meta's model for over 1,600 languages, including Indian and African languages most models miss.", langs: OMNILINGUAL, recommended: NONE, host: None, family: Family::Omnilingual, sha256: Some("951b32409aade32bd525310bb39e9666773ba3fc611a39e817f620936d76c631") },
-    ModelInfo { id: "omnilingual-1b", name: "Omnilingual ASR 1B", archive: "sherpa-onnx-omnilingual-asr-1600-languages-1B-ctc-v2-int8-2026-02-05", size_mb: 787, languages: "1,600+ languages", description: "The larger, more accurate Omnilingual: about 1% character errors on Tamil, Telugu and Kannada in our tests.", langs: OMNILINGUAL, recommended: INDIAN_NOT_HI, host: None, family: Family::Omnilingual, sha256: Some("f4deae6e6cbf4ca785b89eaa3836156581208bf977ea2e6d7ae84d7efcfc3a40") },
+    ModelInfo { id: "whisper-tiny", name: "Whisper Tiny", archive: "sherpa-onnx-whisper-tiny", size_mb: 116, languages: "99 languages", description: "Smallest multilingual Whisper: a quick way to try any language.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("tiny"), sha256: "c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1" },
+    ModelInfo { id: "whisper-base", name: "Whisper Base", archive: "sherpa-onnx-whisper-base", size_mb: 208, languages: "99 languages", description: "Multilingual Whisper, small and quick.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("base"), sha256: "911b2083efd7c0dca2ac3b358b75222660dc09fb716d64fbfc417ba6c99ff3de" },
+    ModelInfo { id: "whisper-small", name: "Whisper Small", archive: "sherpa-onnx-whisper-small", size_mb: 639, languages: "99 languages", description: "Multilingual Whisper with better accuracy.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("small"), sha256: "486a46afbb7ba798507190ffe02fea2dd726049af212e774537efac6afb210a6" },
+    ModelInfo { id: "whisper-turbo", name: "Whisper Large v3 Turbo", archive: "sherpa-onnx-whisper-turbo", size_mb: 564, languages: "99 languages", description: "Best speed-to-accuracy of the Whisper models; needs a fast CPU.", langs: WHISPER, recommended: TURBO_PICKS, host: None, family: Family::Whisper("turbo"), sha256: "b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22" },
+    ModelInfo { id: "whisper-large-v3", name: "Whisper Large v3", archive: "sherpa-onnx-whisper-large-v3", size_mb: 1068, languages: "99 languages", description: "The most accurate Whisper, and the slowest: best on a fast desktop CPU.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("large-v3"), sha256: "2d0e134b3b5fc4a0533baf24a0c9d473b629aa47f030af0a165a05f461df7a03" },
+    ModelInfo { id: "qwen3-asr", name: "Qwen3-ASR 0.6B", archive: "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", size_mb: 878, languages: "30 languages", description: "Alibaba's 2026 model: detects the language and adds punctuation. Slower on CPU.", langs: QWEN3, recommended: &["zh"], host: None, family: Family::Qwen3, sha256: "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96" },
+    ModelInfo { id: "omnilingual-300m", name: "Omnilingual ASR 300M", archive: "sherpa-onnx-omnilingual-asr-1600-languages-300M-ctc-v2-int8-2026-02-05", size_mb: 292, languages: "1,600+ languages", description: "Meta's model for over 1,600 languages, including Indian and African languages most models miss.", langs: OMNILINGUAL, recommended: NONE, host: None, family: Family::Omnilingual, sha256: "951b32409aade32bd525310bb39e9666773ba3fc611a39e817f620936d76c631" },
+    ModelInfo { id: "omnilingual-1b", name: "Omnilingual ASR 1B", archive: "sherpa-onnx-omnilingual-asr-1600-languages-1B-ctc-v2-int8-2026-02-05", size_mb: 787, languages: "1,600+ languages", description: "The larger, more accurate Omnilingual: about 1% character errors on Tamil, Telugu and Kannada in our tests.", langs: OMNILINGUAL, recommended: INDIAN_NOT_HI, host: None, family: Family::Omnilingual, sha256: "f4deae6e6cbf4ca785b89eaa3836156581208bf977ea2e6d7ae84d7efcfc3a40" },
     // Asian languages
-    ModelInfo { id: "tara", name: "Tara by Trelis", archive: "sherpa-onnx-whisper-tara-int8", size_mb: 1043, languages: "Hindi, English", description: "Trelis Research's 2026 Hindi model built on Whisper Large v3: state of the art on Hindi benchmarks and strong on English. Hinglish comes out in Devanagari. Slow on CPU.", langs: &["hi", "en"], recommended: &["hi"], host: Some(TARA_HOST), family: Family::Whisper("tara"), sha256: Some("222520da0687a5847ff5157cf7cc7a9d218efdf44b3119e4c22732b6833f6efb") },
-    ModelInfo { id: "dolphin-small", name: "Dolphin Small", archive: "sherpa-onnx-dolphin-small-ctc-multi-lang-int8-2025-04-02", size_mb: 191, languages: "40 Asian languages", description: "Built for Asian languages: Hindi, Bengali, Tamil, Telugu, Marathi, Urdu, Thai and more. No English.", langs: DOLPHIN, recommended: NONE, host: None, family: Family::Dolphin, sha256: None },
-    ModelInfo { id: "dolphin-base", name: "Dolphin Base", archive: "sherpa-onnx-dolphin-base-ctc-multi-lang-int8-2025-04-02", size_mb: 80, languages: "40 Asian languages", description: "Smaller, faster Dolphin.", langs: DOLPHIN, recommended: NONE, host: None, family: Family::Dolphin, sha256: None },
-    ModelInfo { id: "sense-voice", name: "SenseVoice Small", archive: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17", size_mb: 163, languages: "Chinese, English, Japanese, Korean, Cantonese", description: "Very fast multilingual model for East Asian languages.", langs: EAST_ASIAN, recommended: &["yue"], host: None, family: Family::SenseVoice, sha256: Some("7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e") },
-    ModelInfo { id: "parakeet-ja", name: "Parakeet TDT-CTC 0.6B Japanese", archive: "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8", size_mb: 489, languages: "Japanese", description: "NVIDIA's dedicated Japanese model with punctuation.", langs: &["ja"], recommended: &["ja"], host: None, family: Family::NemoCtc, sha256: Some("4b0a800ef29f4f4c8667339bf6f60d5bfdc2852ddc9dc5741aea65b6f8d1306b") },
-    ModelInfo { id: "zipformer-vi", name: "Zipformer Vietnamese", archive: "sherpa-onnx-zipformer-vi-int8-2025-04-20", size_mb: 60, languages: "Vietnamese", description: "Small dedicated Vietnamese model trained on 70,000 hours.", langs: &["vi"], recommended: &["vi"], host: None, family: Family::Zipformer("epoch-12-avg-8"), sha256: None },
+    ModelInfo { id: "tara", name: "Tara by Trelis", archive: "sherpa-onnx-whisper-tara-int8", size_mb: 1043, languages: "Hindi, English", description: "Trelis Research's 2026 Hindi model built on Whisper Large v3: state of the art on Hindi benchmarks and strong on English. Hinglish comes out in Devanagari. Slow on CPU.", langs: &["hi", "en"], recommended: &["hi"], host: Some(TARA_HOST), family: Family::Whisper("tara"), sha256: "222520da0687a5847ff5157cf7cc7a9d218efdf44b3119e4c22732b6833f6efb" },
+    ModelInfo { id: "dolphin-small", name: "Dolphin Small", archive: "sherpa-onnx-dolphin-small-ctc-multi-lang-int8-2025-04-02", size_mb: 191, languages: "40 Asian languages", description: "Built for Asian languages: Hindi, Bengali, Tamil, Telugu, Marathi, Urdu, Thai and more. No English.", langs: DOLPHIN, recommended: NONE, host: None, family: Family::Dolphin, sha256: "7346b00ffe42396fff5c96d11892f0d4d72ac11418d47c5a8ada2b0f6ac8d27b" },
+    ModelInfo { id: "dolphin-base", name: "Dolphin Base", archive: "sherpa-onnx-dolphin-base-ctc-multi-lang-int8-2025-04-02", size_mb: 80, languages: "40 Asian languages", description: "Smaller, faster Dolphin.", langs: DOLPHIN, recommended: NONE, host: None, family: Family::Dolphin, sha256: "6f23da2303c3c2e5fa6445c450fa2a7133cd57e3da070ae5f97ab9e0dfbb4a54" },
+    ModelInfo { id: "sense-voice", name: "SenseVoice Small", archive: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17", size_mb: 163, languages: "Chinese, English, Japanese, Korean, Cantonese", description: "Very fast multilingual model for East Asian languages.", langs: EAST_ASIAN, recommended: &["yue"], host: None, family: Family::SenseVoice, sha256: "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e" },
+    ModelInfo { id: "parakeet-ja", name: "Parakeet TDT-CTC 0.6B Japanese", archive: "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8", size_mb: 489, languages: "Japanese", description: "NVIDIA's dedicated Japanese model with punctuation.", langs: &["ja"], recommended: &["ja"], host: None, family: Family::NemoCtc, sha256: "4b0a800ef29f4f4c8667339bf6f60d5bfdc2852ddc9dc5741aea65b6f8d1306b" },
+    ModelInfo { id: "zipformer-vi", name: "Zipformer Vietnamese", archive: "sherpa-onnx-zipformer-vi-int8-2025-04-20", size_mb: 60, languages: "Vietnamese", description: "Small dedicated Vietnamese model trained on 70,000 hours.", langs: &["vi"], recommended: &["vi"], host: None, family: Family::Zipformer("epoch-12-avg-8"), sha256: "48d0fdc9b3515eb9b00c4dfec2883207ee5ebe5c95b1959e7afce87fc3391938" },
 ];
 
 pub fn info(id: &str) -> Option<&'static ModelInfo> {
@@ -305,8 +305,7 @@ impl std::fmt::Display for Changed {
 impl std::error::Error for Changed {}
 
 fn check_digest(archive: &Path, m: &ModelInfo, allow_unverified: bool) -> Result<()> {
-    let Some(expected) = m.sha256 else { return Ok(()) };
-    if crate::polish::sha256_hex(archive)? == expected {
+    if crate::polish::sha256_hex(archive)? == m.sha256 {
         return Ok(());
     }
     anyhow::ensure!(allow_unverified, Changed(m.name));
@@ -907,16 +906,14 @@ mod install_tests {
         let dir = temp("sum");
         let file = dir.join("a");
         std::fs::write(&file, b"abc").unwrap();
-        let mut m = ModelInfo { sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), ..*info("parakeet-v2-en").unwrap() };
+        let mut m = ModelInfo { sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", ..*info("parakeet-v2-en").unwrap() };
         assert!(check_digest(&file, &m, false).is_ok());
         m.sha256 = info("parakeet-v2-en").unwrap().sha256;
         let e = check_digest(&file, &m, false).unwrap_err();
         assert!(e.downcast_ref::<Changed>().is_some() && e.to_string().contains("has changed on GitHub") && !e.to_string().contains("try again"), "{e}");
         assert!(check_digest(&file, &m, true).is_ok(), "Download anyway");
-        m.sha256 = None;
-        assert!(check_digest(&file, &m, false).is_ok(), "unpinned");
         for m in MODELS {
-            assert!(m.sha256.is_none_or(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))), "{}", m.id);
+            assert!(m.sha256.len() == 64 && m.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", m.id);
         }
     }
 
@@ -999,7 +996,7 @@ mod bench {
     }
 
     /// Loads every downloaded model and transcribes its own sample clip, then scores every model on
-    /// per-language clips (`<lang>.wav` with the reference text in `<lang>.txt`) for the languages it claims.
+    /// per-language clips (`<lang>.wav` or `<lang>-<n>.wav` with the reference text in the same name `.txt`) for the languages it claims.
     /// OPSTRELLIS_TEST_MODELS=<models> OPSTRELLIS_LANG_WAVS=<clips> cargo test --release compare_models -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1023,20 +1020,29 @@ mod bench {
         }
         let Ok(clips) = std::env::var("OPSTRELLIS_LANG_WAVS") else { return };
         let clips = PathBuf::from(clips);
-        let mut langs: Vec<String> = std::fs::read_dir(&clips).unwrap().filter_map(|e| e.ok()?.path().file_stem()?.to_str().map(String::from)).collect();
-        langs.sort();
+        let mut names: Vec<String> = std::fs::read_dir(&clips).unwrap().filter_map(|e| e.ok()?.path().file_stem()?.to_str().map(String::from)).collect();
+        names.sort();
+        names.dedup();
+        let lang_of = |name: &str| name.split('-').next().unwrap_or(name).to_string();
+        let mut langs: Vec<String> = names.iter().map(|n| lang_of(n)).collect();
         langs.dedup();
-        println!("\n| lang | model | CER | real-time factor | text |\n|---|---|---|---|---|");
+        println!("\n| lang | model | clips | CER | WER | real-time factor | first text |\n|---|---|---|---|---|---|---|");
         for lang in langs {
-            let (Ok(audio), Ok(reference)) = (crate::audio::read_wav(&clips.join(format!("{lang}.wav"))), std::fs::read_to_string(clips.join(format!("{lang}.txt")))) else { continue };
+            let load = |n: &String| Some((crate::audio::read_wav(&clips.join(format!("{n}.wav"))).ok()?, std::fs::read_to_string(clips.join(format!("{n}.txt"))).ok()?));
+            let set: Vec<_> = names.iter().filter(|n| lang_of(n) == lang).filter_map(load).collect();
             for m in installed.iter().filter(|m| m.langs.contains(&lang.as_str())) {
-                let t = std::time::Instant::now();
-                let r = transcribe_blocking(&dir, m.id, Some(&lang), &[], &audio);
-                let rtf = t.elapsed().as_secs_f64() / (audio.len() as f64 / SAMPLE_RATE as f64);
-                match r {
-                    Ok(text) => println!("| {lang} | {} | {:.1}% | {rtf:.3} | {text} |", m.id, 100.0 * cer(&reference, &text)),
-                    Err(e) => println!("| {lang} | {} | ERROR | | {e:#} |", m.id),
+                let (mut c, mut w, mut busy, mut secs, mut first) = (0.0, 0.0, 0.0, 0.0, None);
+                for (audio, reference) in &set {
+                    let t = std::time::Instant::now();
+                    let text = transcribe_blocking(&dir, m.id, Some(&lang), &[], audio).unwrap_or_else(|e| format!("ERROR {e:#}"));
+                    busy += t.elapsed().as_secs_f64();
+                    secs += audio.len() as f64 / SAMPLE_RATE as f64;
+                    c += cer(reference, &text);
+                    w += wer(reference, &text);
+                    first.get_or_insert(text);
                 }
+                let n = set.len().max(1) as f64;
+                println!("| {lang} | {} | {} | {:.1}% | {:.1}% | {:.3} | {} |", m.id, set.len(), 100.0 * c / n, 100.0 * w / n, busy / secs, first.unwrap_or_default());
             }
         }
     }
