@@ -79,6 +79,14 @@ describe('STT adapters', () => {
     expect((f.get('file') as File).size).toBe(wav.length);
   });
 
+  it('OpenAI gpt-transcribe: language and keywords as lists', async () => {
+    await STT_ADAPTERS.openai!({ ...sttReq, prompt: 'OpsTrellis, Vec<u8>', upstreamModel: 'gpt-transcribe' });
+    const f = await form(last());
+    expect(f.getAll('languages[]')).toEqual(['en']);
+    expect(f.getAll('keywords[]')).toEqual(['OpsTrellis']);
+    expect(f.has('language') || f.has('prompt')).toBe(false);
+  });
+
   it('Deepgram: /v1/listen with Token auth, keyterms and language', async () => {
     const r = await STT_ADAPTERS.deepgram!({ ...sttReq, upstreamModel: 'nova-3' });
     expect(r).toEqual({ text: 'hello from deepgram', language: 'en' });
@@ -94,21 +102,21 @@ describe('STT adapters', () => {
     expect(last().query.get('detect_language')).toBe('true');
   });
 
-  it('AssemblyAI: upload, create with speech_model + keyterms_prompt, poll', async () => {
+  it('AssemblyAI: upload, create with speech_models + keyterms_prompt, poll', async () => {
     seen.length = 0;
-    const r = await STT_ADAPTERS.assemblyai!({ ...sttReq, upstreamModel: 'universal' });
+    const r = await STT_ADAPTERS.assemblyai!({ ...sttReq, upstreamModel: 'assemblyai-stt-3-7' });
     expect(r.text).toBe('hello from assemblyai');
     expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual(['POST /v2/upload', 'POST /v2/transcript', 'GET /v2/transcript/tr_1']);
     expect(seen[0]!.headers.authorization).toBe('KEY');
-    expect(JSON.parse(seen[1]!.body.toString())).toEqual({ audio_url: 'https://cdn.assemblyai.example/abc', speech_model: 'universal', language_code: 'en', keyterms_prompt: ['OpsTrellis', 'Kubernetes'] });
+    expect(JSON.parse(seen[1]!.body.toString())).toEqual({ audio_url: 'https://cdn.assemblyai.example/abc', speech_models: ['assemblyai-stt-3-7'], language_code: 'en', keyterms_prompt: ['OpsTrellis', 'Kubernetes'] });
   });
 
   it('ElevenLabs: /v1/speech-to-text with xi-api-key and model_id', async () => {
-    const r = await STT_ADAPTERS.elevenlabs!({ ...sttReq, upstreamModel: 'scribe_v1' });
+    const r = await STT_ADAPTERS.elevenlabs!({ ...sttReq, upstreamModel: 'scribe_v2' });
     expect(r.text).toBe('hello from elevenlabs');
     expect(last().headers['xi-api-key']).toBe('KEY');
     const f = await form(last());
-    expect(f.get('model_id')).toBe('scribe_v1');
+    expect(f.get('model_id')).toBe('scribe_v2');
     expect(f.get('language_code')).toBe('en');
   });
 
@@ -170,69 +178,70 @@ describe('POST /v1/chat/completions', () => {
 
   it('proxies OpenAI-compatible upstreams and meters tokens', async () => {
     const { token, user } = await userWithToken();
-    const res = await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'Hi' }], temperature: 0.2 } });
+    const res = await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'Hi' }], temperature: 0.2 } });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.choices[0].message.content).toBe('Hi!');
-    expect(body.model).toBe('openai/gpt-4o-mini');
+    expect(body.model).toBe('openai/gpt-6-luna');
     const sent = JSON.parse(last().body.toString());
-    expect(sent).toMatchObject({ model: 'gpt-4o-mini', temperature: 0.2, stream: false });
+    expect(sent).toMatchObject({ model: 'gpt-6-luna', reasoning_effort: 'none', stream: false });
+    expect(sent).not.toHaveProperty('temperature');
     expect(last().headers.authorization).toBe('Bearer sk-openai-test');
     const [e] = await db.select().from(usageEvents).where(eq(usageEvents.userId, user.id));
-    // 1000 * 0.15/1M + 500 * 0.60/1M
-    expect(e).toMatchObject({ kind: 'llm', inputTokens: 1000, outputTokens: 500, providerCostUsd: 0.00045, status: 'ok' });
+    // 1000 * 0.10/1M + 500 * 0.50/1M
+    expect(e).toMatchObject({ kind: 'llm', inputTokens: 1000, outputTokens: 500, providerCostUsd: 0.00035, status: 'ok' });
   });
 
   it('translates to the Anthropic Messages API and back', async () => {
     const { token } = await userWithToken();
     const res = await req('/v1/chat/completions', {
       token,
-      json: { model: 'anthropic/claude-haiku-4-5', max_tokens: 300, messages: [{ role: 'system', content: 'Be terse.' }, { role: 'user', content: [{ type: 'text', text: 'Hello' }] }] },
+      json: { model: 'anthropic/claude-haiku-5-5', max_tokens: 300, messages: [{ role: 'system', content: 'Be terse.' }, { role: 'user', content: [{ type: 'text', text: 'Hello' }] }] },
     });
     const body = await res.json();
-    expect(body).toMatchObject({ object: 'chat.completion', model: 'anthropic/claude-haiku-4-5', choices: [{ message: { role: 'assistant', content: 'Hello from Claude' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100 } });
+    expect(body).toMatchObject({ object: 'chat.completion', model: 'anthropic/claude-haiku-5-5', choices: [{ message: { role: 'assistant', content: 'Hello from Claude' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100 } });
     const s = last();
     expect(s.path).toBe('/v1/messages');
     expect(s.headers['x-api-key']).toBe('sk-ant-test');
     expect(s.headers['anthropic-version']).toBe('2023-06-01');
-    expect(JSON.parse(s.body.toString())).toEqual({ model: 'claude-haiku-4-5', max_tokens: 300, system: 'Be terse.', messages: [{ role: 'user', content: 'Hello' }] });
+    expect(JSON.parse(s.body.toString())).toEqual({ model: 'claude-haiku-5-5', max_tokens: 300, system: 'Be terse.', messages: [{ role: 'user', content: 'Hello' }], thinking: { type: 'disabled' } });
   });
 
   it('forwards only allowlisted fields, with n=1 and max_tokens capped', async () => {
     const { token } = await userWithToken();
     const res = await req('/v1/chat/completions', {
       token,
-      json: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'Hi' }], n: 8, max_tokens: 1_000_000, tools: [{ type: 'function' }], service_tier: 'priority', logprobs: true },
+      json: { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'Hi' }], n: 8, max_tokens: 1_000_000, tools: [{ type: 'function' }], service_tier: 'priority', logprobs: true },
     });
     expect(res.status).toBe(200);
-    expect(JSON.parse(last().body.toString())).toEqual({ model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'Hi' }], n: 1, max_tokens: 4096, stream: false });
+    expect(JSON.parse(last().body.toString())).toEqual({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'Hi' }], n: 1, max_completion_tokens: 4096, reasoning_effort: 'none', stream: false });
   });
 
   it('clamps max_tokens to the remaining allowance and checks it atomically', async () => {
     const { token, user } = await userWithToken();
     // free plan: 200k tokens; 1600 left. Each fake reply uses 1500.
-    await db.insert(usageEvents).values({ id: randomUUID(), userId: user.id, source: 'gateway', mode: 'cloud', kind: 'llm', provider: 'openai', model: 'openai/gpt-4o-mini', inputTokens: 200_000 - 1600 });
+    await db.insert(usageEvents).values({ id: randomUUID(), userId: user.id, source: 'gateway', mode: 'cloud', kind: 'llm', provider: 'openai', model: 'openai/gpt-6-luna', inputTokens: 200_000 - 1600 });
     seen.length = 0;
-    const ask = () => req('/v1/chat/completions', { token, json: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'Hi' }] } });
+    const ask = () => req('/v1/chat/completions', { token, json: { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'Hi' }] } });
     const results = await Promise.all([ask(), ask(), ask()]);
     expect(results.map((r) => r.status).sort()).toEqual([200, 200, 402]);
     // The prompt's estimated tokens (about 4 bytes each) come off what is left.
     const prompt = Math.ceil(JSON.stringify({ messages: [{ role: 'user', content: 'Hi' }] }).length / 4);
-    expect(seen.map((s) => JSON.parse(s.body.toString()).max_tokens)).toEqual([1600 - prompt, 100 - prompt]);
+    expect(seen.map((s) => JSON.parse(s.body.toString()).max_completion_tokens)).toEqual([1600 - prompt, 100 - prompt]);
   });
 
   it('rejects a prompt larger than the allowance left', async () => {
     const { token, user } = await userWithToken();
-    await db.insert(usageEvents).values({ id: randomUUID(), userId: user.id, source: 'gateway', mode: 'cloud', kind: 'llm', provider: 'openai', model: 'openai/gpt-4o-mini', inputTokens: 200_000 - 100 });
+    await db.insert(usageEvents).values({ id: randomUUID(), userId: user.id, source: 'gateway', mode: 'cloud', kind: 'llm', provider: 'openai', model: 'openai/gpt-6-luna', inputTokens: 200_000 - 100 });
     seen.length = 0;
-    const res = await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'x'.repeat(2000) }] } });
+    const res = await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'x'.repeat(2000) }] } });
     expect(res.status).toBe(402);
     expect(seen).toHaveLength(0);
   });
 
   it('rejects streaming and unknown models', async () => {
     const { token } = await userWithToken();
-    expect((await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-4o-mini', stream: true, messages: [{ role: 'user', content: 'x' }] } })).status).toBe(400);
+    expect((await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-6-luna', stream: true, messages: [{ role: 'user', content: 'x' }] } })).status).toBe(400);
     expect((await req('/v1/chat/completions', { token, json: { model: 'x/y', messages: [{ role: 'user', content: 'x' }] } })).status).toBe(400);
     expect((await req('/v1/chat/completions', { token, json: { messages: [] } })).status).toBe(400);
   });

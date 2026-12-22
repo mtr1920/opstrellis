@@ -1,4 +1,4 @@
-// Default catalog (inserted when missing on every migrate) and an optional admin from env.
+// Default catalog (inserted into an empty models table) and an optional admin from env.
 import { eq, sql as q } from 'drizzle-orm';
 import { adminError, config } from '../config.js';
 import { pathToFileURL } from 'node:url';
@@ -14,22 +14,22 @@ export const DEFAULT_MODELS: NewModel[] = [
   // Speech-to-text
   { id: 'groq/whisper-large-v3-turbo', kind: 'stt', provider: 'groq', upstreamModel: 'whisper-large-v3-turbo', displayName: 'Groq Whisper Large v3 Turbo', costPerMinUsd: perHour(0.04), fallbackOrder: 10 },
   { id: 'deepgram/nova-3', kind: 'stt', provider: 'deepgram', upstreamModel: 'nova-3', displayName: 'Deepgram Nova-3', streaming: true, costPerMinUsd: 0.0077, fallbackOrder: 15 },
-  { id: 'openai/gpt-4o-mini-transcribe', kind: 'stt', provider: 'openai', upstreamModel: 'gpt-4o-mini-transcribe', displayName: 'OpenAI GPT-4o mini Transcribe', streaming: true, costPerMinUsd: 0.003, fallbackOrder: 20 },
-  { id: 'openai/gpt-4o-transcribe', kind: 'stt', provider: 'openai', upstreamModel: 'gpt-4o-transcribe', displayName: 'OpenAI GPT-4o Transcribe', streaming: true, costPerMinUsd: 0.006, fallbackOrder: 30 },
-  { id: 'assemblyai/universal', kind: 'stt', provider: 'assemblyai', upstreamModel: 'universal', displayName: 'AssemblyAI Universal', streaming: true, costPerMinUsd: perHour(0.15), fallbackOrder: 40 },
-  { id: 'elevenlabs/scribe_v1', kind: 'stt', provider: 'elevenlabs', upstreamModel: 'scribe_v1', displayName: 'ElevenLabs Scribe v1', costPerMinUsd: perHour(0.22), fallbackOrder: 50 },
-  { id: 'openai/whisper-1', kind: 'stt', provider: 'openai', upstreamModel: 'whisper-1', displayName: 'OpenAI Whisper', costPerMinUsd: 0.006, fallbackOrder: 60 },
+  { id: 'openai/gpt-transcribe', kind: 'stt', provider: 'openai', upstreamModel: 'gpt-transcribe', displayName: 'OpenAI GPT Transcribe', streaming: true, costPerMinUsd: 0.0045, fallbackOrder: 20 },
+  { id: 'assemblyai/stt-3-7', kind: 'stt', provider: 'assemblyai', upstreamModel: 'assemblyai-stt-3-7', displayName: 'AssemblyAI STT 3.7', streaming: true, costPerMinUsd: perHour(0.21), fallbackOrder: 40 },
+  { id: 'elevenlabs/scribe_v2', kind: 'stt', provider: 'elevenlabs', upstreamModel: 'scribe_v2', displayName: 'ElevenLabs Scribe v2', costPerMinUsd: perHour(0.2), fallbackOrder: 50 },
   { id: 'google/latest_short', kind: 'stt', provider: 'google', upstreamModel: 'latest_short', displayName: 'Google Cloud Speech (short)', costPerMinUsd: 0.016, fallbackOrder: 70 },
   { id: 'azure/short-audio', kind: 'stt', provider: 'azure', upstreamModel: 'conversation', displayName: 'Azure Speech (short audio)', costPerMinUsd: perHour(1), fallbackOrder: 80 },
   { id: 'local/moonshine-tiny-en', kind: 'stt', provider: 'local', upstreamModel: 'sherpa-onnx-moonshine-tiny-en-int8', displayName: 'Moonshine Tiny (self-hosted)', costPerMinUsd: 0, pricePerMinUsd: 0, fallbackOrder: 90 },
   // LLMs (USD per 1M tokens)
-  { id: 'openai/gpt-4o-mini', kind: 'llm', provider: 'openai', upstreamModel: 'gpt-4o-mini', displayName: 'OpenAI GPT-4o mini', streaming: true, inputPer1mUsd: 0.15, outputPer1mUsd: 0.6, fallbackOrder: 10 },
-  { id: 'groq/llama-3.3-70b-versatile', kind: 'llm', provider: 'groq', upstreamModel: 'llama-3.3-70b-versatile', displayName: 'Groq Llama 3.3 70B', streaming: true, inputPer1mUsd: 0.59, outputPer1mUsd: 0.79, fallbackOrder: 20 },
-  { id: 'anthropic/claude-haiku-4-5', kind: 'llm', provider: 'anthropic', upstreamModel: 'claude-haiku-4-5', displayName: 'Claude Haiku 4.5', streaming: true, inputPer1mUsd: 1, outputPer1mUsd: 5, fallbackOrder: 30 },
+  { id: 'openai/gpt-6-luna', kind: 'llm', provider: 'openai', upstreamModel: 'gpt-6-luna', displayName: 'OpenAI GPT-6 Luna', streaming: true, inputPer1mUsd: 0.1, outputPer1mUsd: 0.5, fallbackOrder: 10 },
+  { id: 'groq/gpt-oss-20b', kind: 'llm', provider: 'groq', upstreamModel: 'openai/gpt-oss-20b', displayName: 'Groq GPT-OSS 20B', streaming: true, inputPer1mUsd: 0.17, outputPer1mUsd: 0.36, fallbackOrder: 20 },
+  { id: 'anthropic/claude-haiku-5-5', kind: 'llm', provider: 'anthropic', upstreamModel: 'claude-haiku-5-5', displayName: 'Claude Haiku 5.5', streaming: true, inputPer1mUsd: 0.1, outputPer1mUsd: 0.5, fallbackOrder: 30 },
 ].map((m) => ({ pricePerMinUsd: m.kind === 'stt' ? 0.02 : 0, ...m }) as NewModel);
 
 export async function seedCatalog() {
-  await db.insert(models).values(DEFAULT_MODELS).onConflictDoNothing();
+  // Only into an empty table: a default the admin deleted must not come back at the next start.
+  const [existing] = await db.select({ id: models.id }).from(models).limit(1);
+  if (!existing) await db.insert(models).values(DEFAULT_MODELS).onConflictDoNothing();
 }
 
 /**

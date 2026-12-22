@@ -100,8 +100,14 @@ export const usageEvents = pgTable(
     status: text('status', { enum: ['ok', 'error'] }).notNull().default('ok'),
     latencyMs: integer('latency_ms'),
     createdAt: createdAt(),
+    /** When a client-reported event arrived (createdAt is the client's clock); bounds the daily upload. */
+    receivedAt: timestamp('received_at', { withTimezone: true }),
   },
-  (t) => [index('usage_user_created_idx').on(t.userId, t.createdAt), index('usage_created_idx').on(t.createdAt)],
+  (t) => [
+    index('usage_user_created_idx').on(t.userId, t.createdAt),
+    index('usage_created_idx').on(t.createdAt),
+    index('usage_user_received_idx').on(t.userId, t.receivedAt),
+  ],
 );
 
 export const models = pgTable('models', {

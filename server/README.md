@@ -33,7 +33,7 @@ Requires Node 22+ and Postgres 14+.
 cp .env.example .env              # then edit; at least DATABASE_URL, MASTER_KEY, ADMIN_EMAIL and ADMIN_PASSWORD
 npm install
 npm run fetch-model               # self-hosted STT model (~100 MB) into ./models
-npm run db:migrate                # applies migrations and inserts the default catalog
+npm run db:migrate                # applies migrations; inserts the default catalog if there are no models
 ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=... npm run db:seed   # optional; the server also does this at startup (see below)
 npm run build && npm start        # http://localhost:8787
 ```
@@ -49,6 +49,38 @@ docker compose up --build         # Postgres + server on :8787, migrations run o
 
 The image downloads the local model at build time (`--build-arg FETCH_MODEL=0` to skip and mount
 `./models` at `/app/models`). The server container restarts unless stopped.
+
+The default catalog is inserted only into an empty `models` table, so a model you delete stays
+deleted. Defaults added by a later release are not inserted into an existing catalog; add them in the
+admin UI. An older catalog has models their providers are shutting down; add the replacement and disable
+the old one:
+
+| Old | Shut down | Replacement (upstream model) |
+|---|---|---|
+| `groq/llama-3.3-70b-versatile` | 2026-08-16 (free and developer plans) | `openai/gpt-oss-20b` |
+| `openai/gpt-4o-mini` | 2027-01-14 | `gpt-6-luna` |
+| `openai/gpt-4o-transcribe`, `openai/gpt-4o-mini-transcribe`, `openai/whisper-1` | 2027-02-26 | `gpt-transcribe` |
+
+`GET /healthz` answers `200 {ok: true}`, or `503 {ok: false}` when the database does not answer a
+query within 2 s (the Docker healthcheck uses it).
+
+### Backups
+
+Everything is in Postgres. With the compose setup (from this folder):
+
+```sh
+docker compose exec -T postgres pg_dump -U postgres -Fc opstrellis > opstrellis.dump
+
+# restore, with the server stopped so nothing writes meanwhile
+docker compose stop server
+docker compose exec -T postgres pg_restore -U postgres -d opstrellis --clean --if-exists < opstrellis.dump
+# then the SQL under "Library sync" below, before the server serves again
+docker compose start server
+```
+
+Back up `MASTER_KEY` separately, somewhere other than next to the dump: the provider keys saved in the
+admin UI are encrypted with it and cannot be read without it. The SQL a restore needs is under
+[Library sync](#library-sync).
 
 ### The first admin
 
@@ -96,7 +128,8 @@ See `.env.example`. The important ones:
 4. Enable the Customer Portal.
 
 Overage minutes are sent as meter events with the usage event id as the idempotency identifier,
-inline after each request and retried every 5 minutes.
+inline after each request and retried every 5 minutes, newest first. Events older than 34 days are not
+sent (Stripe's meter API rejects them after 35); each pass logs how many it skipped.
 
 ## Billing rules
 
@@ -108,10 +141,12 @@ inline after each request and retried every 5 minutes.
   stays linked, so Upgrade answers `409 already_subscribed` and the user pays it in the billing portal.
 - Stripe event times have one-second resolution: an `incomplete` event (a state that only precedes
   Pro) for the tracked subscription cannot replace Pro unless it is strictly newer than the last event
-  applied. `invoice.payment_failed` sets `past_due` without counting as the latest event, so a
-  same-second `unpaid` still applies. Another subscription replaces the tracked one only when it is
+  applied. `invoice.payment_failed` sets `past_due` (only for an invoice of the tracked
+  subscription) without counting as the latest event, so a same-second `unpaid` still applies. Another subscription replaces the tracked one only when it is
   itself an active Pro subscription (a failed second checkout leaves the paying one in place).
-- The period is the Stripe subscription period when known, else the UTC calendar month.
+- The period is the Stripe subscription period when known, else the UTC calendar month. When a linked
+  subscription's period has ended and the renewal webhook has not arrived, a provisional monthly period
+  starts at the old end.
 - BYOK and local usage reported by the desktop is free and only feeds stats.
 - Every gateway call records provider cost (from the catalog) and the billed amount.
 
@@ -124,8 +159,8 @@ Plans and billing stay per user.
 
 - Roles: `admin` manages members, invite codes and the library; `member` reads. The last active
   (not disabled) admin cannot be demoted, removed, or leave while others remain. When a team's last
-  active admin is deleted or disabled by a server admin, a database trigger makes its longest-standing
-  active member admin; a team whose members are all disabled keeps no active admin.
+  active admin is disabled by a server admin (or their user row is deleted from the database; there is no
+  delete route), a database trigger makes its longest-standing active member admin; a team whose members are all disabled keeps no active admin.
 - Invite codes are 128-bit random, URL-safe strings, shown once and stored only as a SHA-256 hash.
   They work for anyone, any number of times, for 7 days or until revoked. Unknown, expired and revoked
   codes get the same `404`, and joining is limited to 10 attempts a minute per signed-in user.
@@ -249,7 +284,13 @@ Gateway (base URL `https://host/v1`, the API token is the "OpenAI key"):
   client still sending gets the response), `503
   local_model_busy` when the self-hosted model has too many requests waiting, `502` all upstreams failed.
   The self-hosted model decodes audio longer than 30 s in consecutive 30 s windows (plain cuts, so a
-  word spoken across a boundary may be split) and joins their text.
+  word spoken across a boundary may be split) and joins their text. It is English only: a `language`
+  other than `en`/`en-*` leaves it out, and ends in `502` when no other model is left.
+- Upstream time limits: a speech model with another after it gets 20 s, plus 1.2 s per minute of audio;
+  the whole chain has 40 s from when the request arrives, and the last model gets what is left (at
+  least 10 s). A chat model with another after it gets 5 to 20 s, by the length of the request, and the
+  last one 60 s. When the client disconnects, no further model is tried; a call already running is
+  finished and counted, since the provider charges for it.
 - `POST /v1/chat/completions` OpenAI body with `stream: false`; returns an OpenAI chat completion. Only `model`,
   `messages`, `temperature`, `top_p`, `max_tokens` (capped at 4096 and the remaining token allowance), `stop` and
   `response_format` are forwarded, with `n: 1`.
@@ -262,8 +303,8 @@ Desktop API:
 - `GET /api/me` → `{user, plan, plan_status, period, usage: {managed_minutes, included_minutes, overage_minutes, remaining_minutes, words, cost_usd}, limits: {included_minutes, overage_per_min_usd, max_overage_minutes, llm_tokens}, preferred_model, preferred_llm}`;
   `PATCH /api/me {name?, preferred_model?, preferred_llm?}`
 - `GET /api/catalog` → `{models: [{id, kind, provider, display_name, streaming, enabled, fallback_order, price_per_min_usd | input_per_1m_usd + output_per_1m_usd}], plans}`
-- `POST /api/usage {events: [{id, provider, model, mode, kind?, audio_seconds, words, input_tokens?, output_tokens?, app_category?, provider_cost_usd?, created_at}]}` (≤500, idempotent by `id`, unknown fields such as text are rejected, `words` ≤ 1,000,000 and token counts ≤ 2³¹−1; 30 requests a minute per user) → `{accepted, duplicates}`
-- `GET /api/stats?tz=Area/City` → totals, WPM, streaks, daily words, app categories, per model
+- `POST /api/usage {events: [{id, provider, model, mode, kind?, audio_seconds, words, input_tokens?, output_tokens?, app_category?, provider_cost_usd?, created_at}]}` (≤500, idempotent by `id`, unknown fields such as text are rejected, `words` ≤ 1,000,000 and token counts ≤ 2³¹−1; 30 requests a minute per user; 20,000 accepted events per user in any 24 hours, beyond that `429 usage_limit` and nothing of the batch is stored, while a batch of duplicates only still succeeds) → `{accepted, duplicates}`
+- `GET /api/stats?tz=Area/City` → totals, WPM, streaks, daily words, app categories, per model (60 requests a minute per user)
 - `GET /api/team`, `GET /api/library?since=N`: the user's team and its shared library (see Teams)
 
 Dashboard-only: `/api/auth/{signup,login,logout}`, `GET /api/auth/signup` → `{open}` (whether the signup

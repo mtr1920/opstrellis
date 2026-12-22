@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { currentPeriod, priceUsage, quotaError, quotaMessage, splitUsage } from '../src/billing.js';
 import { streaks } from '../src/usage.js';
 
-const pro = { plan: 'pro' as const, planStatus: 'active', periodStart: null, periodEnd: null };
-const free = { plan: 'free' as const, planStatus: 'active', periodStart: null, periodEnd: null };
+const pro = { plan: 'pro' as const, planStatus: 'active', periodStart: null, periodEnd: null, stripeSubscriptionId: null };
+const free = { plan: 'free' as const, planStatus: 'active', periodStart: null, periodEnd: null, stripeSubscriptionId: null };
 
 describe('splitUsage', () => {
   it('is fully included below the allowance', () => {
@@ -100,6 +100,25 @@ describe('currentPeriod', () => {
     expect(currentPeriod({ ...pro, periodStart, periodEnd }, new Date('2026-04-02T00:00:00Z')).start.toISOString()).toBe(
       '2026-04-01T00:00:00.000Z',
     );
+  });
+});
+
+describe('currentPeriod after a subscription period ended without its renewal webhook', () => {
+  const linked = { ...pro, stripeSubscriptionId: 'sub_1', periodStart: new Date('2026-01-31T08:00:00Z'), periodEnd: new Date('2026-02-28T08:00:00Z') };
+  const at = (now: string, user = linked) => {
+    const p = currentPeriod(user, new Date(now));
+    return [p.start.toISOString(), p.end.toISOString()];
+  };
+
+  it('starts a provisional month at the old end', () => {
+    expect(at('2026-02-28T08:00:00Z')).toEqual(['2026-02-28T08:00:00.000Z', '2026-03-28T08:00:00.000Z']);
+  });
+
+  it('rolls forward whole months, clamping to the end of short ones', () => {
+    expect(at('2026-05-30T00:00:00Z')).toEqual(['2026-05-28T08:00:00.000Z', '2026-06-28T08:00:00.000Z']);
+    const month31 = { ...linked, periodStart: new Date('2025-12-31T00:00:00Z'), periodEnd: new Date('2026-01-31T00:00:00Z') };
+    expect(at('2026-02-01T00:00:00Z', month31)).toEqual(['2026-01-31T00:00:00.000Z', '2026-02-28T00:00:00.000Z']);
+    expect(at('2026-03-01T00:00:00Z', month31)).toEqual(['2026-02-28T00:00:00.000Z', '2026-03-31T00:00:00.000Z']);
   });
 });
 

@@ -27,5 +27,5 @@ USER node
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s \
   CMD node -e "fetch('http://localhost:'+process.env.PORT+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
-# Apply migrations (idempotent, also inserts missing default models), then serve.
+# Apply migrations (idempotent; seeds the model catalog of an empty database), then serve.
 CMD ["sh", "-c", "node dist/db/migrate.js && node dist/index.js"]
