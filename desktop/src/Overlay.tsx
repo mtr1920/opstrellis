@@ -8,6 +8,13 @@ const ROWS = 5;
 const empty = () => Array<number>(COLS).fill(0);
 const IDLE: DictationState = { status: "idle", mode: "dictate", handsFree: false, stage: "", micReady: false };
 
+/** Shown in place of a crashed pill: nothing, until the dictation ends and it can start afresh. */
+export function OverlayFailed({ reset }: { reset: () => void }) {
+  useEffect(() => { api.questionShown(null).catch(() => {}); }, []);
+  useEvent("dictation-state", (s) => { if (s.status === "idle") reset(); });
+  return null;
+}
+
 export default function Overlay() {
   const [state, setState] = useState<DictationState>(IDLE);
   const [levels, setLevels] = useState(empty);

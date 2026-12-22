@@ -30,6 +30,7 @@ const paths = {
   moon: "M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z",
   sparkle: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z",
   undo: "M3 12a9 9 0 1 0 2.6-6.4L3 8M3 3v5h5",
+  upload: "M12 16V4m-5 5 5-5 5 5M4 17v3h16v-3",
 } as const;
 
 export type IconName = keyof typeof paths;

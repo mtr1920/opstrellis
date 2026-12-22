@@ -63,6 +63,7 @@ row Settings shows. A sun/moon button beside Settings in the sidebar flips light
   --selected: rgba(59, 91, 219, 0.12);  /* tinted fill of the selected sidebar / section item */
   --text: #1d1d1f; --text-2: #4f4f56; --muted: #6e6e76;
   --accent: #3b5bdb; --accent-text: #2f4ac0; --accent-soft: #e9edfb;
+  --danger-btn: #c4292f;                /* solid destructive button, white label; same in both themes */
   --toolbar: rgba(247, 247, 248, 0.8);  /* + backdrop blur */
   --radius: 12px; --radius-sm: 8px; --radius-xs: 4px; --capsule: 14px;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1); --fast: 0.12s;
@@ -161,6 +162,9 @@ Smooth, never showy. Everything uses `--ease`; nothing bounces.
   - ⌘1–⌘5 (Ctrl on Linux) open the sidebar pages, ⌘, opens Settings, and ⌘F focuses the page's search.
     They match physical keys, so they work on any layout, and they do nothing while a dialog is open.
   - Escape closes a dialog, except while the shortcut recorder is capturing.
+- **Dialogs.** Focus starts inside, the rest of the window is inert, and focus returns to what opened
+  the dialog. Deleting a note, a meeting or history asks first; small entries (a word, a snippet, an
+  action) and models that can be downloaded again don't.
 - **Overlay pill.**
   - 44px high, radius 22, translucent and blurred with a 1px hairline. It follows the theme: a light
     pill in light mode, a dark pill in dark mode.

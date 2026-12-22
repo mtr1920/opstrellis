@@ -22,15 +22,18 @@ export default function Notetaker({ settings }: { settings: Settings }) {
   const [meetings, setMeetings] = useState<Note[]>([]);
   const [open, setOpen] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [recordingNote, setRecordingNote] = useState<number | null>(null);
+  const [removing, setRemoving] = useState<Note | null>(null);
 
   const loadMeetings = () => api.listNotes("meeting").then(setMeetings, () => {});
 
   const loadStatus = () =>
-    api.meetingStatus().then((s) => { setActive(s.active); setBusy(s.finishing && !s.active); setStartedAt(s.startedAt);
+    api.meetingStatus().then((s) => { setActive(s.active); setBusy(s.finishing && !s.active); setStartedAt(s.startedAt); 
+      setRecordingNote((id) => s.noteId ?? (s.finishing ? id : null));
       // After Stop the backend's slot is already empty; keep showing the transcript while it finishes.
       if (s.active || s.transcript) setTranscript(s.transcript);
     }, () => {});
-  useEvent("meeting-status", loadStatus);
+  useEvent("meeting-status", () => { loadStatus(); loadMeetings(); });
   useEffect(() => {
     loadStatus();
     api.listInputDevices().then(setDevices, () => {});
@@ -46,6 +49,7 @@ export default function Notetaker({ settings }: { settings: Settings }) {
   useEvent("meeting-transcript", setTranscript);
   useEvent("meeting-done", (d) => {
     setBusy(false);
+    setRecordingNote(null);
     if (d.error) setError(d.error);
     loadMeetings().then(() => d.noteId && setOpen(d.noteId));
   });
@@ -66,6 +70,14 @@ export default function Notetaker({ settings }: { settings: Settings }) {
       setActive(false);
       setBusy(true);
     } catch (e) { setError(errMsg(e)); }
+  }
+
+  async function remove(note: Note) {
+    setRemoving(null);
+    setError(null);
+    try { await api.deleteNote(note.id); } catch (e) { setError(errMsg(e)); }
+    loadStatus();
+    loadMeetings();
   }
 
   async function draft(note: Note, kind: "email" | "crm") {
@@ -150,6 +162,10 @@ export default function Notetaker({ settings }: { settings: Settings }) {
                           <Icon name={copied === `actions-${m.id}` ? "check" : "copy"} />Copy action items
                         </button>
                       )}
+                      <button className="btn danger" onClick={() => setRemoving(m)} disabled={m.id === recordingNote}
+                        title={m.id === recordingNote ? "This meeting is still being recorded or saved." : undefined}>
+                        <Icon name="trash" />Delete
+                      </button>
                     </div>
                   </>
                 )}
@@ -158,6 +174,16 @@ export default function Notetaker({ settings }: { settings: Settings }) {
           </div>
         )}
       </Section>
+
+      {removing && (
+        <Modal title="Delete meeting?" onClose={() => setRemoving(null)}
+          footer={<>
+            <button className="btn" onClick={() => setRemoving(null)}>Cancel</button>
+            <button className="btn danger solid" onClick={() => remove(removing)}>Delete</button>
+          </>}>
+          “{removing.title}” and its notes are deleted. This can't be undone.
+        </Modal>
+      )}
 
       {followUp && (
         <Modal title={followUp.title} onClose={closeDraft}

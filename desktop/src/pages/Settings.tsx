@@ -5,20 +5,20 @@ import {
 import { Icon } from "../icons";
 import { LLM_SERVICES, OTHER_SERVICE, serviceFor } from "../llmServices";
 import { WorkspacesSection } from "./Workspaces";
-import { IS_MAC, Keys, isSingleKey, Modal, Page, Progress, Row, Search, Section, Toggle, UnencryptedWarning, comboText, useModelDownloads, type SettingsProps } from "../ui";
+import { IS_MAC, Keys, isSingleKey, Modal, Page, PlainKeyWarning, Progress, Row, Search, Section, Toggle, UnencryptedWarning, comboText, useModelDownloads, useSecretsInFile, type SettingsProps } from "../ui";
 
 export const PROVIDERS: Record<ProviderKind, string> = {
   local: "Local model (offline)", openai: "OpenAI-compatible", deepgram: "Deepgram", assemblyai: "AssemblyAI",
   google: "Google Cloud", azure: "Azure Speech", elevenlabs: "ElevenLabs", cloud: "OpsTrellis Cloud",
 };
 export const MODELS: Record<Exclude<ProviderKind, "local">, string[]> = {
-  openai: ["gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"],
+  openai: ["gpt-transcribe"],
   deepgram: ["nova-3", "nova-2"],
-  assemblyai: ["universal-streaming", "best", "nano"],
+  assemblyai: ["assemblyai-stt-3-7", "universal-2"],
   google: ["latest_long", "latest_short"],
   azure: ["default"],
-  elevenlabs: ["scribe_v1"],
-  cloud: ["auto", "deepgram/nova-3", "groq/whisper-large-v3-turbo", "local/moonshine-base"],
+  elevenlabs: ["scribe_v2", "scribe_v3"],
+  cloud: ["auto", "deepgram/nova-3", "groq/whisper-large-v3-turbo", "local/moonshine-tiny-en"],
 };
 const STREAMING: ProviderKind[] = ["local", "openai", "deepgram", "assemblyai", "cloud"];
 const LANGUAGES: [string, string][] = [
@@ -189,6 +189,7 @@ export function LlmSection({ settings, set, saveNow }: SettingsProps & { saveNow
   const update = (patch: Partial<Settings["llm"]>) => set("llm", { ...llm, ...patch });
   const [key, setKey] = useState("");
   const [hasKey, setHasKey] = useState(false);
+  const [plainKeys, loadPlainKeys] = useSecretsInFile();
   const [msg, setMsg] = useState<string | null>(null);
   const [test, setTest] = useState<{ busy?: boolean; ok?: string; error?: string }>({});
   // "Other" with an empty address looks like OpenAI in the saved settings, so the pick is remembered here.
@@ -205,6 +206,7 @@ export function LlmSection({ settings, set, saveNow }: SettingsProps & { saveNow
       await saveNow();
       await api.setSecret("llm", key.trim());
       setKey(""); setHasKey(true); setMsg(null);
+      void loadPlainKeys();
     } catch (e) { setMsg(errMsg(e)); }
   }
   async function removeKey() {
@@ -212,6 +214,7 @@ export function LlmSection({ settings, set, saveNow }: SettingsProps & { saveNow
       await saveNow();
       await api.deleteSecret("llm");
       setHasKey(false); setMsg(null);
+      void loadPlainKeys();
     } catch (e) { setMsg(errMsg(e)); }
   }
   async function runTest() {
@@ -279,6 +282,7 @@ export function LlmSection({ settings, set, saveNow }: SettingsProps & { saveNow
                 <button className="btn" onClick={saveKey} disabled={!key.trim()}>Save key</button>
                 {hasKey && <button className="btn" onClick={removeKey}>Remove key</button>}
               </div>
+              <PlainKeyWarning show={hasKey && plainKeys} />
               {service.keyUrl && !hasKey && <span className="meta">Get a key at {service.keyUrl}</span>}
               {msg && <div className="error">{msg}</div>}
             </label>
@@ -311,26 +315,27 @@ function LocalPolish({ settings, set }: SettingsProps) {
   const [error, setError] = useState<string | null>(null);
   const load = () => api.polishModels().then(setModels, (e) => setError(errMsg(e)));
   useEffect(() => void load(), []);
+  const [pending, setPending] = useState<Set<string>>(new Set());
+  const settle = (id: string) => setPending((prev) => { const next = new Set(prev); next.delete(id); return next; });
   // A finished download is used when the chosen model isn't downloaded.
   const progress = useModelDownloads((id) => {
+    settle(id);
     void load();
     if (models.some((m) => m.id === id) && !chosen?.installed) update({ model: id });
   });
-  // Retrying hides that model's last error until the new attempt reports progress.
-  const [retried, setRetried] = useState<Record<string, unknown>>({});
   const chosen = models.find((m) => m.id === llm.model) ?? models.find((m) => m.id === "s1-mini");
   const instructs = models.filter((m) => m.kind === "instruct" && m.installed);
   const rewrite = chosen?.kind === "cleanup" ? instructs.find((m) => m.id === llm.localRewrite) : undefined;
   const download = (m: PolishModel) => {
     setError(null);
-    setRetried((r) => ({ ...r, [m.id]: progress[m.id] }));
-    api.downloadPolishModel(m.id).catch((e) => setError(errMsg(e)));
+    setPending((prev) => new Set(prev).add(m.id));
+    api.downloadPolishModel(m.id).then(() => settle(m.id), (e) => { settle(m.id); setError(errMsg(e)); });
   };
 
   const row = (m: PolishModel) => {
     const p = progress[m.id];
-    const busy = (!!p && !p.error) || m.downloading;
-    const failed = p !== retried[m.id] ? p?.error : null;
+    const busy = pending.has(m.id) || (p ? !p.error && !p.done : m.downloading);
+    const failed = pending.has(m.id) ? null : p?.error;
     const pct = p?.total && !p.done ? Math.min(100, Math.floor((p.downloaded / p.total) * 100)) : null;
     const langs = m.languages.length === 0 ? "Any language" : m.languages.length === 1 && m.languages[0] === "en" ? "English" : `${m.languages.length} languages`;
     return (
@@ -519,7 +524,8 @@ function HotkeyInput({ value, onChange, single }: { value: string; onChange: (v:
           ? (single === true ? "Press a key combination, or a single key like 🌐 fn or Right ⌥. Esc keeps the current one."
             : "Press a key combination. Esc keeps the current one.")
           : "Click to change"}
-        onClick={() => { setRecording(!recording); setPreview(""); }} onKeyDown={onKeyDown} onBlur={() => setRecording(false)}>
+        // WebKit on macOS doesn't focus a clicked button, so it would get no keydown or blur.
+        onClick={(e) => { e.currentTarget.focus(); setRecording(!recording); setPreview(""); }} onKeyDown={onKeyDown} onBlur={() => setRecording(false)}>
         {recording ? preview || "Press keys…" : <Keys combo={value} />}
       </button>
     </div>
@@ -548,7 +554,8 @@ function Microphone({ settings, set }: SettingsProps) {
 function Providers({ settings, set, saveNow, localModels }: Props & { localModels: LocalModel[] }) {
   const chain = settings.sttChain;
   const [secrets, setSecrets] = useState<string[]>([]);
-  const loadSecrets = () => api.hasSecrets().then(setSecrets, () => {});
+  const [plainKeys, loadPlainKeys] = useSecretsInFile();
+  const loadSecrets = () => { void loadPlainKeys(); return api.hasSecrets().then(setSecrets, () => {}); };
   useEffect(() => void loadSecrets(), []);
 
   const update = (id: string, patch: Partial<SttEntry>) => set("sttChain", chain.map((e) => (e.id === id ? { ...e, ...patch } : e)));
@@ -572,7 +579,7 @@ function Providers({ settings, set, saveNow, localModels }: Props & { localModel
         <ProviderEntry key={entry.id} entry={entry} index={i} count={chain.length} localModels={localModels}
           hasKey={secrets.includes(`stt:${entry.id}`)} onKeySaved={loadSecrets} saveNow={saveNow}
           update={(p) => update(entry.id, p)} move={(d) => move(i, d)} remove={() => remove(entry.id)}
-          primary={chain.findIndex((e) => e.enabled) === i} />
+          primary={chain.findIndex((e) => e.enabled) === i} plainKeys={plainKeys} />
       ))}
       <div className="row"><button className="btn" onClick={add}><Icon name="plus" />Add provider</button></div>
     </>
@@ -580,16 +587,16 @@ function Providers({ settings, set, saveNow, localModels }: Props & { localModel
 }
 
 interface EntryProps {
-  entry: SttEntry; index: number; count: number; primary: boolean; localModels: LocalModel[]; hasKey: boolean;
+  entry: SttEntry; index: number; count: number; primary: boolean; localModels: LocalModel[]; hasKey: boolean; plainKeys: boolean;
   update: (p: Partial<SttEntry>) => void; move: (d: number) => void; remove: () => void;
   onKeySaved: () => void; saveNow: () => Promise<void>;
 }
 
-function ProviderEntry({ entry, index, count, primary, localModels, hasKey, update, move, remove, onKeySaved, saveNow }: EntryProps) {
+function ProviderEntry({ entry, index, count, primary, localModels, hasKey, plainKeys, update, move, remove, onKeySaved, saveNow }: EntryProps) {
   const [key, setKey] = useState("");
   const [test, setTest] = useState<{ busy?: boolean; text?: string; latencyMs?: number; error?: string } | null>(null);
   const installed = localModels.filter((m) => m.installed);
-  const needsKey = entry.provider !== "local";
+  const needsKey = entry.provider !== "local" && entry.provider !== "cloud";
 
   async function saveKey() {
     try { await saveNow(); await api.setSecret(`stt:${entry.id}`, key.trim()); setKey(""); onKeySaved(); }
@@ -647,10 +654,10 @@ function ProviderEntry({ entry, index, count, primary, localModels, hasKey, upda
             </>
           )}
         </label>
-        {(entry.provider === "openai" || entry.provider === "cloud") && (
+        {entry.provider === "openai" && (
           <label className="field span2">
-            <span>Base URL <em>{entry.provider === "openai" ? "optional: Groq, Fireworks, self-hosted…" : "optional: self-hosted gateway"}</em></span>
-            <input value={entry.baseUrl ?? ""} placeholder={entry.provider === "openai" ? "https://api.openai.com/v1" : "Uses your OpsTrellis Cloud URL"}
+            <span>Base URL <em>optional: Groq, Fireworks, self-hosted…</em></span>
+            <input value={entry.baseUrl ?? ""} placeholder="https://api.openai.com/v1"
               onChange={(e) => {
                 update({ baseUrl: e.target.value || null });
                 if (hasKey) saveNow().then(onKeySaved, () => {});
@@ -667,15 +674,16 @@ function ProviderEntry({ entry, index, count, primary, localModels, hasKey, upda
         )}
         {needsKey && (
           <label className="field span2">
-            <span>API key {hasKey && <em className="ok">saved</em>}
-              {entry.provider === "cloud" && !hasKey && <em>optional when signed in</em>}</span>
+            <span>API key {hasKey && <em className="ok">saved</em>}</span>
             <div className="inline">
               <input type="password" value={key} placeholder={hasKey ? "••••••••  (enter to replace)" : "Paste your API key"}
                 onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === "Enter" && key.trim() && saveKey()} />
               <button className="btn" onClick={saveKey} disabled={!key.trim()}>Save key</button>
             </div>
+            <PlainKeyWarning show={hasKey && plainKeys} />
           </label>
         )}
+        {entry.provider === "cloud" && <p className="meta span2">Uses your OpsTrellis Cloud account. Sign in under Account.</p>}
       </div>
       <div className="provider-foot">
         {STREAMING.includes(entry.provider) ? (
@@ -886,14 +894,20 @@ function LocalModels({ models, reload, settings, set }: SettingsProps & { models
 function Privacy({ settings, set }: SettingsProps) {
   const [confirm, setConfirm] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [shorter, setShorter] = useState<number | null>(null);
   const r = settings.privacy.historyRetentionDays;
   const retention = r === null ? "forever" : String(r);
+  const keep = (days: number | null) => set("privacy", { ...settings.privacy, historyRetentionDays: days });
 
   return (
     <>
       <Row title="Keep history" desc={r === 0 ? "Privacy mode: dictations are not saved." : "Older dictations are deleted automatically."}>
         <select value={retention}
-          onChange={(e) => set("privacy", { ...settings.privacy, historyRetentionDays: e.target.value === "forever" ? null : Number(e.target.value) })}>
+          onChange={(e) => {
+            const days = e.target.value === "forever" ? null : Number(e.target.value);
+            if (days !== null && (r === null || days < r)) setShorter(days);
+            else keep(days);
+          }}>
           <option value="forever">Forever</option>
           <option value="30">30 days</option>
           <option value="7">7 days</option>
@@ -926,6 +940,17 @@ function Privacy({ settings, set }: SettingsProps) {
             }}>Delete everything</button>
           </>}>
           This deletes every saved dictation and kept recording on this computer. Your Insights totals are kept. This can't be undone.
+        </Modal>
+      )}
+      {shorter !== null && (
+        <Modal title={shorter === 0 ? "Stop saving history?" : `Keep only ${shorter} days of history?`} onClose={() => setShorter(null)}
+          footer={<>
+            <button className="btn" onClick={() => setShorter(null)}>Cancel</button>
+            <button className="btn danger solid" onClick={() => { keep(shorter); setShorter(null); }}>Delete history</button>
+          </>}>
+          {shorter === 0
+            ? "This deletes every saved dictation and kept recording on this computer, and new ones aren't saved."
+            : `This deletes saved dictations and recordings older than ${shorter} days.`} Your Insights totals are kept. This can't be undone.
         </Modal>
       )}
     </>
@@ -1279,7 +1304,7 @@ function About({ settings, set, update: pending, download }: SettingsProps & { u
   };
   const status = !offered ? null
     : installing ? "Installing the update. OpsTrellis will reopen on the new version."
-    : ready ? `OpsTrellis will close and reopen on the new version.${IS_MAC ? " macOS may ask for Accessibility and Input Monitoring again." : ""}`
+    : ready ? `${update?.newer ? `Version ${update.latest.replace(/^v/, "")} is ready. ` : ""}OpsTrellis will close and reopen on the new version.${IS_MAC ? " macOS may ask for Accessibility and Input Monitoring again." : ""}`
     : <>{update?.newer ? `Version ${update.latest.replace(/^v/, "")} is available.` : "Downloading the update."}
       {downloading && <Progress value={(download.percent ?? 0) / 100} />}</>;
   const primary = manual ? "btn" : "btn primary";

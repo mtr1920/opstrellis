@@ -217,7 +217,8 @@ export interface Events {
   "workspaces-changed": null;
 }
 
-export interface MeetingStatus { active: boolean; finishing: boolean; startedAt: string | null; transcript: string }
+/** `noteId`: the note the recording is being written to, null if none. */
+export interface MeetingStatus { active: boolean; finishing: boolean; startedAt: string | null; transcript: string; noteId: number | null }
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -233,6 +234,8 @@ export const api = {
   setSecret: (id: string, value: string) => call<void>("set_secret", { id, value }),
   deleteSecret: (id: string) => call<void>("delete_secret", { id }),
   hasSecrets: () => call<string[]>("has_secrets"),
+  /** True when some API key had to be saved in a plain file because the system keychain was unavailable. */
+  secretsInFile: () => call<boolean>("secrets_in_file"),
   listInputDevices: () => call<string[]>("list_input_devices"),
 
   listHistory: (query: string, limit = 200, offset = 0) =>

@@ -47,7 +47,9 @@ export default function Dictionary() {
   return (
     <Page title="Dictionary" actions={<>
       {entries.length > 0 && <Search value={query} onChange={setQuery} />}
-      <button className="btn" onClick={() => fileInput.current?.click()}>Import list…</button>
+      <button className="btn compact" title="Import list" aria-label="Import list…" onClick={() => fileInput.current?.click()}>
+        <Icon name="upload" /><span className="btn-label">Import list…</span>
+      </button>
       <button className="btn primary" onClick={add}><Icon name="plus" />Add new</button>
     </>}>
       <input ref={fileInput} type="file" accept=".txt,text/plain" hidden

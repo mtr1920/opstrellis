@@ -24,13 +24,36 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/opstrellis
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm, cache-dependency-path: server/package-lock.json }
       - run: npm ci
       - run: npm run fetch-model
       - run: npm run typecheck
       - run: npm test
+
+  ui:
+    # The desktop UI in a browser with a mock backend: the design rules and past regressions.
+    runs-on: ubuntu-24.04
+    defaults: { run: { working-directory: desktop } }
+    env: { PW_DIR: /tmp/pw, OUT: /tmp/design }
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck -S warning ../install.sh e2e/*.sh
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: npm, cache-dependency-path: desktop/package-lock.json }
+      - run: npm ci
+      - name: Browser
+        run: |
+          npm install --prefix "$PW_DIR" playwright@1.66.1
+          "$PW_DIR/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          echo "CHROME=$(find ~/.cache/ms-playwright -type f \( -name chrome-headless-shell -o -name headless_shell \) | head -1)" >> "$GITHUB_ENV"
+      - name: UI checks
+        run: |
+          npx vite --port 1430 --strictPort &
+          curl -sf --retry 30 --retry-delay 1 --retry-connrefused http://localhost:1430/ >/dev/null
+          node e2e/design_check.mjs
+          node e2e/review_regressions.mjs
 
   desktop:
     strategy:
@@ -46,7 +69,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     defaults: { run: { working-directory: desktop } }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Installer and release regressions (fixture payloads)
         run: |
           python3 ../tests/test_installer.py
@@ -57,10 +80,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
             libasound2-dev libpulse-dev libxdo-dev libssl-dev libsecret-1-dev patchelf
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with: { node-version: 22, cache: npm, cache-dependency-path: desktop/package-lock.json }
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with: { toolchain: stable }
+        with: { toolchain: stable, components: clippy }
       # A release is built from scratch, never from a cache another run wrote.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -68,7 +91,7 @@ jobs:
           workspaces: desktop/src-tauri
           # A cached build links against the sherpa-onnx libraries in ~/.cache/sherpa-onnx, so keep
           # them in the same entry.
-          key: sherpa-onnx-2.0.1-verified
+          key: sherpa-onnx-2.0.4-verified
           cache-directories: ~/.cache/sherpa-onnx
       - name: sherpa-onnx libraries
         # rust-cache empties unknown folders under target/ before saving, which would leave
@@ -77,13 +100,13 @@ jobs:
         run: |
           # Digests from GitHub's release assets: these libraries are linked into the published app.
           case "$RUNNER_OS" in
-            Linux) name=sherpa-onnx-v2.0.1-linux-x64-shared-lib sha=532c45bbd41036d83cd70606797529aa8086c2053395a58967736c727625b120 ;;
-            macOS) name=sherpa-onnx-v2.0.1-osx-arm64-static-lib sha=d7a9b14f337958e7373c8c650f046df33d210bbaff2f33cb8322dda663ee5e1c ;;
+            Linux) name=sherpa-onnx-v2.0.4-linux-x64-shared-lib sha=aa6c181dc00285bb56ad0c9d7dcce77e536d44e265f96cb87da29cc8761ab242 ;;
+            macOS) name=sherpa-onnx-v2.0.4-osx-arm64-static-lib sha=9ad41dac6b0dec78a6750a494eb596c9eadce91e0f232bfe1b361b1ced7cd25e ;;
           esac
           dir="$HOME/.cache/sherpa-onnx"
           if [ ! -d "$dir/$name/lib" ]; then
             mkdir -p "$dir"
-            curl -fsSL -o "$RUNNER_TEMP/$name.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/$name.tar.bz2"
+            curl -fsSL -o "$RUNNER_TEMP/$name.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$name.tar.bz2"
             echo "$sha  $RUNNER_TEMP/$name.tar.bz2" | shasum -a 256 -c -
             tar xjf "$RUNNER_TEMP/$name.tar.bz2" -C "$dir" && rm "$RUNNER_TEMP/$name.tar.bz2"
           fi
@@ -102,11 +125,13 @@ jobs:
       - name: Unit tests (with the real local model for the fallback test)
         run: |
           mkdir -p /tmp/opstrellis-models && cd /tmp/opstrellis-models
-          # GitHub has no published digest for this older asset, so it can't be pinned yet.
           curl -fsSL -o moonshine.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-en-int8.tar.bz2
+          echo "d5fe6ec4334fef36255b2a4010412cad4c007e33103fec62fb5d17cad88086f2  moonshine.tar.bz2" | shasum -a 256 -c -
           tar xjf moonshine.tar.bz2 && rm moonshine.tar.bz2
           touch sherpa-onnx-moonshine-tiny-en-int8/.complete
           cd "$GITHUB_WORKSPACE/desktop/src-tauri" && cargo test
+      - name: Clippy (fails on likely bugs, only lists style)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
       - name: Bundle
         # Every build makes the signed updater artifacts the in-app updater installs: the AppImage's
         # .sig, and macOS's OpsTrellis.app.tar.gz with its .sig. Release tags sign with the real key.
@@ -153,7 +178,7 @@ jobs:
           OPSTRELLIS_TEST_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)"
           export OPSTRELLIS_TEST_ASSET OPSTRELLIS_TEST_VERSION
           python3 ../tests/test_installer.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: opstrellis-${{ runner.os }}
           path: |
@@ -165,16 +190,16 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [server, desktop]
+    needs: [server, ui, desktop]
     runs-on: ubuntu-24.04
     permissions: { contents: write }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check the tag matches the app version
         run: |
           version=$(grep -m1 '^version' desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::Tag $GITHUB_REF_NAME doesn't match Cargo.toml version $version"; exit 1; }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { path: artifacts }
       - name: Publish the release
         env: { GH_TOKEN: "${{ github.token }}" }
@@ -208,7 +233,7 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       OPSTRELLIS_VERSION: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash install.sh
       - run: bash install.sh
       - name: Graphics library every Linux desktop has (AppImages leave it to the system)

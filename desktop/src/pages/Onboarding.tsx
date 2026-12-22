@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, errMsg, useEvent, type LocalModel, type ProviderKind, type SttEntry } from "../api";
 import { Icon } from "../icons";
-import { Keys, Progress, useModelDownloads, type SettingsProps } from "../ui";
+import { Keys, PlainKeyWarning, Progress, useDialog, useModelDownloads, useSecretsInFile, type SettingsProps } from "../ui";
 import { MODELS, PROVIDERS, PermissionsInfo } from "./Settings";
 
 const DEFAULT_LOCAL = "moonshine-tiny-en";
@@ -24,10 +25,11 @@ export default function Onboarding({ settings, set, saveNow, onClose }: Props) {
     }
   }
 
+  const dialog = useDialog(onClose);
   const steps = ["Welcome", "Speech provider", "Try it"];
-  return (
-    <div className="modal-backdrop">
-      <div className="modal onboarding" role="dialog" aria-label="Set up OpsTrellis">
+  return createPortal(
+    <div className="modal-backdrop" ref={dialog}>
+      <div className="modal onboarding" role="dialog" aria-modal="true" aria-label="Set up OpsTrellis" tabIndex={-1}>
         <div className="modal-head">
           <div className="steps">
             {steps.map((s, i) => (
@@ -61,7 +63,8 @@ export default function Onboarding({ settings, set, saveNow, onClose }: Props) {
             : <button className="btn primary" onClick={finish}>Finish</button>}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -71,6 +74,7 @@ function ChooseProvider({ settings, set, onReady }: SettingsProps & { onReady: (
   const [key, setKey] = useState("");
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [plainKeys, loadPlainKeys] = useSecretsInFile();
 
   const loadModel = () => api.listLocalModels().then((ms) => setModel(ms.find((m) => m.id === DEFAULT_LOCAL) ?? null), () => {});
   useEffect(() => void loadModel(), []);
@@ -92,6 +96,7 @@ function ChooseProvider({ settings, set, onReady }: SettingsProps & { onReady: (
     const id = settings.sttChain.find((x) => x.provider === provider && x.model === model)?.id ?? crypto.randomUUID();
     try {
       await api.setSecret(`stt:${id}`, key.trim());
+      void loadPlainKeys();
       choose({ provider, model, streaming: ["openai", "deepgram", "assemblyai"].includes(provider) }, id);
       setKey("");
     } catch (e) { setError(errMsg(e)); }
@@ -114,13 +119,14 @@ function ChooseProvider({ settings, set, onReady }: SettingsProps & { onReady: (
         <div className="card choice">
           <h3>Use your own API key</h3>
           <p className="meta">Cloud providers are the most accurate, especially for accents and noisy rooms.</p>
-          <select value={provider} onChange={(e) => setProvider(e.target.value as typeof provider)}>
+          <select aria-label="Provider" value={provider} onChange={(e) => setProvider(e.target.value as typeof provider)}>
             {KEY_PROVIDERS.map((k) => <option key={k} value={k}>{PROVIDERS[k]}</option>)}
           </select>
           <div className="inline">
             <input type="password" placeholder="API key" aria-label="API key" value={key} onChange={(e) => setKey(e.target.value)} />
             <button className="btn" disabled={!key.trim()} onClick={saveKey}>Save</button>
           </div>
+          <PlainKeyWarning show={plainKeys} />
         </div>
       </div>
       {done && <p className="ok"><Icon name="check" />{done} You can add fallbacks later in Settings.</p>}

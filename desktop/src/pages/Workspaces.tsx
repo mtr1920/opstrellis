@@ -63,7 +63,9 @@ export function WorkspacesSection({ id, settings, set }: SettingsProps & { id: s
       const [x, y] = [pos.x / devicePixelRatio, pos.y / devicePixelRatio];
       return !!r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
     };
-    getCurrentWebview()
+    let webview: ReturnType<typeof getCurrentWebview>;
+    try { webview = getCurrentWebview(); } catch { return; } // no drag and drop without one
+    webview
       .onDragDropEvent(async ({ payload }) => {
         if (payload.type === "enter" || payload.type === "over") setOver(inside(payload.position));
         else if (payload.type === "drop") {
