@@ -12,6 +12,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const CHUNK: usize = SAMPLE_RATE as usize / 10;
+/// How often a microphone that went away is tried again.
+const REOPEN_EVERY: Duration = Duration::from_millis(500);
+/// How long a chosen microphone that went away is waited for before the default one takes over.
+const CHOSEN_ONLY: Duration = Duration::from_secs(2);
+/// A shorter gap in the audio loses at most a syllable: not worth a warning.
+const NOTICEABLE_GAP: Duration = Duration::from_millis(700);
 
 pub fn input_devices() -> Vec<String> {
     let host = cpal::default_host();
@@ -26,6 +32,7 @@ fn name_of(d: &cpal::Device) -> Option<String> {
 
 pub struct Recording {
     stop: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
     buffer: Arc<Mutex<Vec<i16>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -42,6 +49,13 @@ impl Recording {
         Ok(rec)
     }
 
+    /// Records `device` and never another one: a meeting's second input stands for the other people.
+    pub fn start_only(device: String) -> Result<Recording> {
+        let (rec, ready) = Recording::spawn(Some(device), false, None, |_| {})?;
+        Recording::wait_ready(&rec, &ready)?;
+        Ok(rec)
+    }
+
     /// Starts capturing without waiting for the device (opening can take ~1 s, e.g. the first
     /// PulseAudio connection or Bluetooth). Pass the receiver to `wait_ready` to learn the outcome.
     pub fn open(
@@ -49,22 +63,37 @@ impl Recording {
         chunks: Option<UnboundedSender<Vec<i16>>>,
         on_level: impl Fn(f32) + Send + 'static,
     ) -> Result<(Recording, mpsc::Receiver<Result<()>>)> {
+        Recording::spawn(device_name, true, chunks, on_level)
+    }
+
+    fn spawn(
+        device_name: Option<String>,
+        or_default: bool,
+        chunks: Option<UnboundedSender<Vec<i16>>>,
+        on_level: impl Fn(f32) + Send + 'static,
+    ) -> Result<(Recording, mpsc::Receiver<Result<()>>)> {
         let stop = Arc::new(AtomicBool::new(false));
         let buffer = Arc::new(Mutex::new(Vec::with_capacity(SAMPLE_RATE as usize * 30)));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        let (stop2, buffer2) = (stop.clone(), buffer.clone());
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let (stop2, interrupted2, buffer2) = (stop.clone(), interrupted.clone(), buffer.clone());
         // cpal streams are !Send on some platforms, so the stream lives on its own thread.
         let thread = std::thread::Builder::new().name("opstrellis-audio".into()).spawn(move || {
-            if let Err(e) = capture(device_name, stop2, buffer2, chunks, on_level, &ready_tx) {
+            if let Err(e) = capture(device_name, or_default, stop2, interrupted2, buffer2, chunks, on_level, &ready_tx) {
                 let _ = ready_tx.send(Err(e));
             }
         })?;
-        Ok((Recording { stop, buffer, thread: Some(thread) }, ready_rx))
+        Ok((Recording { stop, interrupted, buffer, thread: Some(thread) }, ready_rx))
     }
 
     /// Blocks until the device opened (Ok) or failed / timed out (Err; capture is stopped).
     pub fn wait_ready(rec: &Recording, ready: &mpsc::Receiver<Result<()>>) -> Result<()> {
         Recording::wait_ready_with(&rec.stop, ready)
+    }
+
+    /// Set once the microphone was gone long enough for speech to be missing.
+    pub fn interrupted(&self) -> Arc<AtomicBool> {
+        self.interrupted.clone()
     }
 
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
@@ -112,35 +141,51 @@ impl Drop for Recording {
     }
 }
 
-fn capture(
-    device_name: Option<String>,
-    stop: Arc<AtomicBool>,
-    buffer: Arc<Mutex<Vec<i16>>>,
-    chunks: Option<UnboundedSender<Vec<i16>>>,
-    on_level: impl Fn(f32),
-    ready: &mpsc::Sender<Result<()>>,
-) -> Result<()> {
+/// An open microphone: its stream, what it delivers, and whether it stopped delivering.
+struct Input {
+    frames: mpsc::Receiver<Vec<f32>>,
+    resampler: Resampler,
+    ended: Arc<AtomicBool>,
+    _stream: cpal::Stream,
+}
+
+/// Errors after which a stream sends no more audio. The others are glitches, or the system moved
+/// the stream to another device by itself.
+fn ends_stream(kind: cpal::ErrorKind) -> bool {
+    matches!(kind, cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::HostUnavailable)
+}
+
+fn open_input(device_name: Option<&str>, or_default: bool) -> Result<Input> {
     let host = cpal::default_host();
-    let device = match &device_name {
+    let device = match device_name {
         Some(name) => host
             .input_devices()?
-            .find(|d| name_of(d).as_ref() == Some(name))
-            .or_else(|| host.default_input_device()),
-        None => host.default_input_device(),
-    }
-    .context("No microphone found")?;
+            .find(|d| name_of(d).as_deref() == Some(name))
+            .or_else(|| or_default.then(|| host.default_input_device()).flatten())
+            .with_context(|| if or_default { "No microphone found".to_string() } else { format!("“{name}” isn't connected") })?,
+        None => host.default_input_device().context("No microphone found")?,
+    };
     let config = device.default_input_config().context("Microphone has no usable input format")?;
     let channels = config.channels() as usize;
     let rate = config.sample_rate();
-    let (tx, rx) = mpsc::channel::<Vec<f32>>();
-    let err_fn = |e| log::error!("audio stream error: {e}");
+    let (tx, frames) = mpsc::channel::<Vec<f32>>();
+    let ended = Arc::new(AtomicBool::new(false));
     let mut stream_config: cpal::StreamConfig = config.into();
-    let build_stream = |cfg: &cpal::StreamConfig, tx: mpsc::Sender<Vec<f32>>| match config.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&device, cfg, channels, tx, err_fn),
-        cpal::SampleFormat::I16 => build::<i16>(&device, cfg, channels, tx, err_fn),
-        cpal::SampleFormat::U16 => build::<u16>(&device, cfg, channels, tx, err_fn),
-        cpal::SampleFormat::I32 => build::<i32>(&device, cfg, channels, tx, err_fn),
-        f => Err(anyhow!("Unsupported sample format {f:?}")),
+    let build_stream = |cfg: &cpal::StreamConfig, tx: mpsc::Sender<Vec<f32>>| {
+        let ended = ended.clone();
+        let err_fn = move |e: cpal::Error| {
+            log::error!("audio stream error: {e}");
+            if ends_stream(e.kind()) {
+                ended.store(true, Ordering::SeqCst);
+            }
+        };
+        match config.sample_format() {
+            cpal::SampleFormat::F32 => build::<f32>(&device, cfg, channels, tx, err_fn),
+            cpal::SampleFormat::I16 => build::<i16>(&device, cfg, channels, tx, err_fn),
+            cpal::SampleFormat::U16 => build::<u16>(&device, cfg, channels, tx, err_fn),
+            cpal::SampleFormat::I32 => build::<i32>(&device, cfg, channels, tx, err_fn),
+            f => Err(anyhow!("Unsupported sample format {f:?}")),
+        }
     };
     // Prefer a small buffer: the default can be huge (ALSA→PulseAudio uses 2 s), which delays
     // partials and can drop the first words. Not every backend accepts every size, so try a few.
@@ -164,17 +209,39 @@ fn capture(
     };
     stream.play().context("Could not start the microphone")?;
     log::info!("recording from {:?} at {rate} Hz x{channels}", name_of(&device));
+    Ok(Input { frames, resampler: Resampler::new(rate, SAMPLE_RATE), ended, _stream: stream })
+}
 
+/// Records until `stop`. A microphone that goes away (unplugged, a changed sample rate) is opened
+/// again, or with `or_default` the default one instead; `interrupted` is set when speech may be missing meanwhile.
+#[allow(clippy::too_many_arguments)]
+fn capture(
+    device_name: Option<String>,
+    or_default: bool,
+    stop: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+    buffer: Arc<Mutex<Vec<i16>>>,
+    chunks: Option<UnboundedSender<Vec<i16>>>,
+    on_level: impl Fn(f32),
+    ready: &mpsc::Sender<Result<()>>,
+) -> Result<()> {
+    let mut input = Some(open_input(device_name.as_deref(), or_default)?);
+    let (mut lost_at, mut retry_at) = (None::<Instant>, Instant::now());
     let mut ready = Some(ready);
-    let mut resampler = Resampler::new(rate, SAMPLE_RATE);
     let mut pending: Vec<i16> = Vec::with_capacity(CHUNK * 2);
     let mut last_level = Instant::now();
     let mut level_acc = (0f64, 0usize);
     loop {
         let stopping = stop.load(Ordering::SeqCst);
+        // Read before draining, so what the stream delivered until it ended is kept.
+        let ended = input.as_ref().is_some_and(|i| i.ended.load(Ordering::SeqCst));
+        if input.is_none() && !stopping {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // Drain whatever the callback produced; after stop, take what's left and exit.
-        while let Ok(frame) = rx.recv_timeout(Duration::from_millis(if stopping { 0 } else { 20 })) {
-            let out = resampler.process(&frame);
+        while let Some(Ok(frame)) = input.as_ref().map(|i| i.frames.recv_timeout(Duration::from_millis(if stopping { 0 } else { 20 }))) {
+            let Some(input) = input.as_mut() else { break };
+            let out = input.resampler.process(&frame);
             for s in &out {
                 level_acc.0 += (*s as f64) * (*s as f64);
                 level_acc.1 += 1;
@@ -184,8 +251,11 @@ fn capture(
             // `play()` can return before a Bluetooth device starts delivering audio. The cue
             // means it is safe to speak, so announce readiness only after the first samples.
             if !pcm.is_empty() {
+                let gap = lost_at.take().is_some_and(|at| at.elapsed() > NOTICEABLE_GAP);
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(Ok(()));
+                } else if gap {
+                    interrupted.store(true, Ordering::SeqCst);
                 }
             }
             pending.extend_from_slice(&pcm);
@@ -212,8 +282,23 @@ fn capture(
         if stopping {
             break;
         }
+        if ended {
+            input = None;
+            lost_at.get_or_insert_with(Instant::now);
+        }
+        if input.is_none() && Instant::now() >= retry_at {
+            let waited = lost_at.is_some_and(|at| at.elapsed() > CHOSEN_ONLY);
+            match open_input(device_name.as_deref(), or_default && waited) {
+                Ok(i) => input = Some(i),
+                Err(e) => log::warn!("reopening the microphone: {e:#}"),
+            }
+            retry_at = Instant::now() + REOPEN_EVERY;
+        }
     }
-    drop(stream);
+    drop(input);
+    if lost_at.is_some_and(|at| at.elapsed() > NOTICEABLE_GAP) {
+        interrupted.store(true, Ordering::SeqCst);
+    }
     if let (Some(c), false) = (&chunks, pending.is_empty()) {
         let _ = c.send(pending);
     }
@@ -385,6 +470,13 @@ pub fn quietest(samples: &[i16], from: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_errors_that_end_the_audio_reopen_the_microphone() {
+        use cpal::ErrorKind::*;
+        assert!([DeviceNotAvailable, StreamInvalidated, HostUnavailable].into_iter().all(ends_stream));
+        assert!(![DeviceChanged, Xrun, RealtimeDenied, DeviceBusy].into_iter().any(ends_stream), "the stream goes on");
+    }
 
     /// Live test (needs a microphone): cargo test stop_is_prompt -- --ignored
     #[test]

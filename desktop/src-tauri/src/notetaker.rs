@@ -19,6 +19,7 @@ pub struct Meeting {
     task: tauri::async_runtime::JoinHandle<()>,
     pub started_at: String,
     pub transcript: Arc<Mutex<String>>,
+    note_id: Arc<Mutex<Option<i64>>>,
 }
 
 /// Note formats for the AI summary: (id, name, what to write). `summary_prompt` says whether the
@@ -69,10 +70,15 @@ pub struct MeetingStatus {
     pub finishing: bool,
     pub started_at: Option<String>,
     pub transcript: String,
+    /// The note this meeting is being saved to, once anything was transcribed.
+    pub note_id: Option<i64>,
 }
 
 const CHUNK_MAX: usize = SAMPLE_RATE as usize * 30;
 const CHUNK_MIN: usize = SAMPLE_RATE as usize * 10;
+const PAUSE: usize = SAMPLE_RATE as usize * 6 / 10;
+/// Audio kept for another try after every provider failed on it: 20 minutes.
+const MISSED_MAX: usize = SAMPLE_RATE as usize * 60 * 20;
 
 pub fn start(app: &Arc<App>, second_device: Option<String>, template: Option<String>) -> Result<()> {
     let mut slot = app.meeting.lock().unwrap();
@@ -85,15 +91,17 @@ pub fn start(app: &Arc<App>, second_device: Option<String>, template: Option<Str
     }
     let mic = Recording::start(settings.microphone.clone(), None, |_| {})?;
     let other = match second_device.filter(|d| !d.is_empty()) {
-        Some(d) => Some(Recording::start(Some(d), None, |_| {})?),
+        Some(d) => Some(Recording::start_only(d)?),
         None => None,
     };
     let stop = Arc::new(AtomicBool::new(false));
     let transcript = Arc::new(Mutex::new(String::new()));
     let started_at = crate::db::now_rfc3339();
     let template = template.filter(|t| TEMPLATES.iter().any(|(id, ..)| id == t)).unwrap_or_else(|| "general".into());
-    let task = tauri::async_runtime::spawn(run(app.clone(), mic, other, stop.clone(), transcript.clone(), started_at.clone(), template));
-    *slot = Some(Meeting { stop, task, started_at, transcript });
+    let draft = Draft::new(note_title(&started_at, &template));
+    let note_id = draft.id.clone();
+    let task = tauri::async_runtime::spawn(run(app.clone(), mic, other, stop.clone(), transcript.clone(), draft, template));
+    *slot = Some(Meeting { stop, task, started_at, transcript, note_id });
     let _ = app.handle.emit("meeting-status", ());
     Ok(())
 }
@@ -161,8 +169,8 @@ static FINISHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 pub fn status(app: &App) -> MeetingStatus {
     let finishing = FINISHING.load(Ordering::SeqCst) > 0;
     match &*app.meeting.lock().unwrap() {
-        Some(m) => MeetingStatus { active: true, finishing, started_at: Some(m.started_at.clone()), transcript: m.transcript.lock().unwrap().clone() },
-        None => MeetingStatus { active: false, finishing, started_at: None, transcript: String::new() },
+        Some(m) => MeetingStatus { active: true, finishing, started_at: Some(m.started_at.clone()), transcript: m.transcript.lock().unwrap().clone(), note_id: *m.note_id.lock().unwrap() },
+        None => MeetingStatus { active: false, finishing, started_at: None, transcript: String::new(), note_id: None },
     }
 }
 
@@ -211,7 +219,7 @@ fn chunk_ready(me: &[i16], them: Option<&[i16]>) -> bool {
     if n <= CHUNK_MIN {
         return false;
     }
-    let tail = n - SAMPLE_RATE as usize * 6 / 10;
+    let tail = n - PAUSE;
     match them {
         Some(them) => audio::is_silent(&mix(&me[tail..], &them[tail..])),
         None => audio::is_silent(&me[tail..]),
@@ -242,9 +250,13 @@ impl Timeline {
     }
 
     /// The rest once the devices stopped, including the last moments of both sources.
-    fn finish(mut self, mic: Vec<i16>, other: Vec<i16>) -> Chunk {
+    fn finish(mut self, mic: Vec<i16>, other: Vec<i16>) -> Vec<Chunk> {
         self.feed(mic, other, true);
-        self.take()
+        let mut chunks = vec![self.take()];
+        while !self.me.is_empty() {
+            chunks.push(self.take());
+        }
+        chunks
     }
 
     fn feed(&mut self, mic: Vec<i16>, other: Vec<i16>, flush: bool) {
@@ -260,14 +272,27 @@ impl Timeline {
         }
     }
 
+    /// At most `CHUNK_MAX`: more is waiting when a provider was slow, and some refuse longer audio.
     fn take(&mut self) -> Chunk {
-        (std::mem::take(&mut self.me), self.them.as_mut().map(std::mem::take))
+        let n = if self.me.len() <= CHUNK_MAX {
+            self.me.len()
+        } else {
+            let me = &self.me[..CHUNK_MAX];
+            let cut = match &self.them {
+                Some(them) => audio::split_point(&mix(me, &them[..CHUNK_MAX]), PAUSE, CHUNK_MAX - SAMPLE_RATE as usize),
+                None => audio::split_point(me, PAUSE, CHUNK_MAX - SAMPLE_RATE as usize),
+            };
+            cut.filter(|c| *c > 0).unwrap_or(CHUNK_MAX)
+        };
+        (self.me.drain(..n).collect(), self.them.as_mut().map(|t| t.drain(..n).collect()))
     }
 }
 
-async fn run(app: Arc<App>, mic: Recording, other: Option<Recording>, stop: Arc<AtomicBool>, transcript: Arc<Mutex<String>>, started_at: String, template: String) {
+async fn run(app: Arc<App>, mic: Recording, other: Option<Recording>, stop: Arc<AtomicBool>, transcript: Arc<Mutex<String>>, mut draft: Draft, template: String) {
     let (mic_buf, other_buf) = (mic.buffer(), other.as_ref().map(|o| o.buffer()));
+    let interruptions = [Some(mic.interrupted()), other.as_ref().map(|o| o.interrupted())];
     let labelled = other.is_some();
+    let (mut missed, mut any_words) = (Missed::default(), false);
     let mut timeline = Timeline::new(labelled);
     let mut last = None;
     let mut total_ms = 0i64;
@@ -280,8 +305,16 @@ async fn run(app: Arc<App>, mic: Recording, other: Option<Recording>, stop: Arc<
         let mut words = false;
         if let Some((me, them)) = timeline.push(mic_new, other_new) {
             total_ms += audio::duration_ms(&me);
-            let heard = transcribe_turns(&app, &me, them.as_deref(), &transcript, &mut last).await;
+            let heard = transcribe_turns(&app, &me, them.as_deref(), &transcript, &mut last, &mut missed).await;
             (words, failing) = (heard.words, heard.failed && !heard.words);
+            any_words |= words;
+            if words && !heard.failed {
+                retry_missed(&app, &mut missed, &transcript, false).await;
+            }
+            if any_words {
+                let text = transcript.lock().unwrap().clone();
+                draft.save_progress(&app, &text);
+            }
         }
         if heard_speech(words, failing, loud) {
             last_speech = Instant::now();
@@ -299,12 +332,30 @@ async fn run(app: Arc<App>, mic: Recording, other: Option<Recording>, stop: Arc<
         Some(o) => tokio::task::spawn_blocking(move || o.stop()).await.unwrap_or_default(),
         None => Vec::new(),
     };
-    let (me, them) = timeline.finish(mic_rest, other_rest);
-    total_ms += audio::duration_ms(&me);
-    transcribe_turns(&app, &me, them.as_deref(), &transcript, &mut last).await;
+    let mut reachable = true;
+    for (me, them) in timeline.finish(mic_rest, other_rest) {
+        total_ms += audio::duration_ms(&me);
+        let heard = transcribe_turns(&app, &me, them.as_deref(), &transcript, &mut last, &mut missed).await;
+        any_words |= heard.words;
+        reachable = !heard.failed;
+    }
+    if reachable {
+        any_words |= retry_missed(&app, &mut missed, &transcript, true).await;
+    }
 
     let text = transcript.lock().unwrap().clone();
-    let note = finish_note(&app, &text, &started_at, total_ms, &template, labelled, stopped_why).await;
+    let mut remarks: Vec<&str> = stopped_why.into_iter().collect();
+    if interruptions.iter().flatten().any(|i| i.load(Ordering::SeqCst)) {
+        remarks.push("An audio input disconnected during this meeting, so some speech may be missing.");
+    }
+    if missed.any_left(&text) {
+        remarks.push("Transcription failed for the parts marked “not transcribed”.");
+    }
+    let note = if any_words {
+        finish_note(&app, &text, &mut draft, total_ms, &template, labelled, &remarks).await
+    } else {
+        Err(anyhow!("Nothing was transcribed"))
+    };
     FINISHING.fetch_sub(1, Ordering::SeqCst);
     if let Some(why) = stopped_why {
         app.outcome("warn", if note.is_ok() { format!("{why} The note is saved.") } else { format!("{why} No note was saved.") });
@@ -314,40 +365,109 @@ async fn run(app: Arc<App>, mic: Recording, other: Option<Recording>, stop: Arc<
 
 /// Transcribes a chunk into the live transcript: as before for the microphone alone, otherwise
 /// each source on its own as `Me` / `Them` turns.
-async fn transcribe_turns(app: &App, me: &[i16], them: Option<&[i16]>, transcript: &Mutex<String>, last: &mut Option<Speaker>) -> Heard {
-    let failed = AtomicBool::new(false);
+async fn transcribe_turns(app: &App, me: &[i16], them: Option<&[i16]>, transcript: &Mutex<String>, last: &mut Option<Speaker>, missed: &mut Missed) -> Heard {
+    let mut heard = Heard::default();
+    let mut text_of = |result: ChunkText, audio: &[i16]| match result {
+        Ok(text) => {
+            heard.words |= text.is_some();
+            text
+        }
+        Err(Failed) => {
+            heard.failed = true;
+            Some(missed.keep(audio))
+        }
+    };
     let turns: Vec<(Option<Speaker>, String)> = match them {
-        None => transcribe_chunk(app, me, &failed).await.map(|text| (None, text)).into_iter().collect(),
+        None => text_of(transcribe_chunk(app, me).await, me).map(|text| (None, text)).into_iter().collect(),
         Some(them) => {
             let local = app.settings().stt_chain.iter().find(|e| e.enabled).is_some_and(|e| e.provider == crate::settings::ProviderKind::Local);
             // A cloud provider handles both sides at once, so chunks don't back up. A local model
             // decodes one at a time, and waiting for it would use up the second side's timeout.
             let (me_text, them_text) = if local {
-                (transcribe_chunk(app, me, &failed).await, transcribe_chunk(app, them, &failed).await)
+                (transcribe_chunk(app, me).await, transcribe_chunk(app, them).await)
             } else {
-                tokio::join!(transcribe_chunk(app, me, &failed), transcribe_chunk(app, them, &failed))
+                tokio::join!(transcribe_chunk(app, me), transcribe_chunk(app, them))
             };
+            let (me_text, them_text) = (text_of(me_text, me), text_of(them_text, them));
             let me_first = me_text.is_some() && them_text.is_some() && speech_onset(me) <= speech_onset(them);
             chunk_turns(me_text, them_text, me_first).into_iter().map(|(s, text)| (Some(s), text)).collect()
         }
     };
-    let failed = failed.load(Ordering::SeqCst);
     if turns.is_empty() {
-        return Heard { words: false, failed };
+        return heard;
     }
     let mut t = transcript.lock().unwrap();
     for (speaker, text) in turns {
         append_turn(&mut t, last, speaker, &text);
     }
     let _ = app.handle.emit("meeting-transcript", t.clone());
-    Heard { words: true, failed }
+    heard
 }
 
-/// The chunk's text, or None when it is silent, nothing was recognized or every provider failed
-/// (then `failed` is set).
-async fn transcribe_chunk(app: &App, chunk: &[i16], failed: &AtomicBool) -> Option<String> {
-    if audio::is_silent(chunk) {
-        return None;
+/// Every provider failed on a chunk.
+struct Failed;
+/// A chunk's text, or None when nobody spoke or nothing was recognized.
+type ChunkText = std::result::Result<Option<String>, Failed>;
+
+/// Chunks every provider failed on, oldest first, each with the placeholder that stands for it in
+/// the transcript until another try succeeds.
+#[derive(Default)]
+struct Missed {
+    chunks: std::collections::VecDeque<(String, Vec<i16>)>,
+    count: usize,
+}
+
+impl Missed {
+    fn keep(&mut self, audio: &[i16]) -> String {
+        self.count += 1;
+        // Fewer words than `is_echo` compares, so two of them side by side both stay.
+        let placeholder = format!("[not transcribed: {}s, #{}]", audio.len().div_ceil(SAMPLE_RATE as usize), self.count);
+        self.chunks.push_back((placeholder.clone(), audio.to_vec()));
+        while self.chunks.len() > 1 && self.chunks.iter().map(|(_, a)| a.len()).sum::<usize>() > MISSED_MAX {
+            self.chunks.pop_front();
+        }
+        placeholder
+    }
+
+    /// Whether the transcript still has placeholders, also of audio no longer kept.
+    fn any_left(&self, transcript: &str) -> bool {
+        self.count > 0 && transcript.contains("[not transcribed: ")
+    }
+}
+
+/// Puts a missed chunk's text where its placeholder is.
+fn fill_in(transcript: &mut String, placeholder: &str, text: Option<&str>) {
+    let text = text.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "));
+    *transcript = transcript.replacen(placeholder, text.as_deref().unwrap_or("[no words]"), 1);
+}
+
+/// Tries missed chunks again: the oldest, or with `all` every one until two in a row fail, as in an
+/// outage. One that fails goes last, so it can't hold up the others. Returns whether any gave words.
+async fn retry_missed(app: &App, missed: &mut Missed, transcript: &Mutex<String>, all: bool) -> bool {
+    let (mut words, mut failures) = (false, 0);
+    for _ in 0..if all { missed.chunks.len() } else { 1 } {
+        let Some((placeholder, audio)) = missed.chunks.pop_front() else { break };
+        let Ok(text) = transcribe_chunk(app, &audio).await else {
+            missed.chunks.push_back((placeholder, audio));
+            failures += 1;
+            if failures == 2 {
+                break;
+            }
+            continue;
+        };
+        failures = 0;
+        words |= text.is_some();
+        let mut t = transcript.lock().unwrap();
+        fill_in(&mut t, &placeholder, text.as_deref());
+        let _ = app.handle.emit("meeting-transcript", t.clone());
+    }
+    words
+}
+
+async fn transcribe_chunk(app: &App, chunk: &[i16]) -> ChunkText {
+    let quiet = chunk.to_vec();
+    if !tokio::task::spawn_blocking(move || crate::vad::heard(&quiet)).await.unwrap_or(true) {
+        return Ok(None);
     }
     let settings = app.settings();
     let providers = app.providers(&settings);
@@ -360,13 +480,12 @@ async fn transcribe_chunk(app: &App, chunk: &[i16], failed: &AtomicBool) -> Opti
     }
     match result {
         Ok((text, _)) if !crate::stt::clean_transcript(&text).is_empty() => {
-            Some(crate::text::apply_dictionary(&crate::stt::clean_transcript(&text), &app.db.list_dictionary().unwrap_or_default()))
+            Ok(Some(crate::text::apply_dictionary(&crate::stt::clean_transcript(&text), &app.db.list_dictionary().unwrap_or_default())))
         }
-        Ok(_) => None,
+        Ok(_) => Ok(None),
         Err(e) => {
-            failed.store(true, Ordering::SeqCst);
             app.report_error(&format!("Notetaker: {e:#}"));
-            None
+            Err(Failed)
         }
     }
 }
@@ -447,12 +566,81 @@ fn append_turn(t: &mut String, last: &mut Option<Speaker>, speaker: Option<Speak
     t.push_str(&text);
 }
 
-async fn finish_note(app: &App, transcript: &str, started_at: &str, total_ms: i64, template: &str, labelled: bool, stopped_why: Option<&str>) -> Result<Note> {
-    if transcript.trim().is_empty() {
-        return Err(anyhow!("Nothing was transcribed"));
+/// The body's first line until the meeting is finished.
+const IN_PROGRESS: &str = "_Recording in progress._";
+const CUT_OFF: &str = "_OpsTrellis closed before this meeting was finished, so its last moments and the summary are missing._";
+
+/// Notes of meetings not finished yet.
+static OPEN: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+/// Whether a meeting is still being saved to this note.
+pub fn is_open(note_id: i64) -> bool {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&note_id)
+}
+
+/// At launch: says so in the notes of meetings a quit or crash cut off.
+pub fn recover_interrupted(db: &crate::db::Db) {
+    match db.replace_meeting_heading(IN_PROGRESS, CUT_OFF) {
+        Ok(0) => {}
+        Ok(n) => log::info!("{n} interrupted meeting(s) kept as notes"),
+        Err(e) => log::warn!("recovering interrupted meetings failed: {e:#}"),
     }
-    let settings = app.settings();
+}
+
+/// A meeting's note, saved after every chunk so that a quit or crash can't lose the meeting.
+struct Draft {
+    id: Arc<Mutex<Option<i64>>>,
+    title: String,
+}
+
+impl Draft {
+    fn new(title: String) -> Self {
+        Draft { id: Arc::new(Mutex::new(None)), title }
+    }
+
+    fn save(&mut self, db: &crate::db::Db, body: String) -> Result<Note> {
+        let mut id = self.id.lock().unwrap();
+        // Gone (a restored backup, say): written as a new note rather than nowhere.
+        let existing = id.filter(|id| matches!(db.get_note(*id), Ok(Some(_))));
+        let note = db.upsert_note(Note { id: existing, title: self.title.clone(), body, updated_at: None, kind: "meeting".into() })?;
+        if note.id != *id {
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|o| Some(*o) != *id);
+            open.extend(note.id);
+            *id = note.id;
+        }
+        Ok(note)
+    }
+
+    fn save_progress(&mut self, app: &App, transcript: &str) {
+        let new = self.id.lock().unwrap().is_none();
+        match self.save(&app.db, format!("{IN_PROGRESS}\n\n## Transcript\n\n{transcript}")) {
+            Ok(_) if new => {
+                let _ = app.handle.emit("meeting-status", ());
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("saving the meeting so far failed: {e:#}"),
+        }
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        let id = *self.id.lock().unwrap_or_else(|e| e.into_inner());
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| Some(*o) != id);
+    }
+}
+
+fn note_title(started_at: &str, template: &str) -> String {
     let when = chrono::DateTime::parse_from_rfc3339(started_at).map(|d| d.format("%b %-d, %H:%M").to_string()).unwrap_or_default();
+    match TEMPLATES.iter().find(|(id, ..)| *id == template).map(|t| t.1).filter(|_| template != "general") {
+        Some(name) => format!("Meeting · {when} · {name}"),
+        None => format!("Meeting · {when}"),
+    }
+}
+
+async fn finish_note(app: &App, transcript: &str, draft: &mut Draft, total_ms: i64, template: &str, labelled: bool, remarks: &[&str]) -> Result<Note> {
+    let settings = app.settings();
     let minutes = (total_ms as f64 / 60_000.0).round().max(1.0);
     let mut body = String::new();
     if settings.llm.enabled && settings.llm.provider == crate::polish::PROVIDER && crate::polish::instruct_model(&settings, &app.models_dir).is_none() {
@@ -469,16 +657,11 @@ async fn finish_note(app: &App, transcript: &str, started_at: &str, total_ms: i6
             }
         }
     }
-    if let Some(why) = stopped_why {
-        body.push_str(&format!("_{why}_\n\n"));
+    for remark in remarks {
+        body.push_str(&format!("_{remark}_\n\n"));
     }
     body.push_str(&format!("## Transcript ({minutes} min)\n\n{transcript}"));
-    let name = TEMPLATES.iter().find(|(id, ..)| *id == template).map(|t| t.1).filter(|_| template != "general");
-    let title = match name {
-        Some(name) => format!("Meeting · {when} · {name}"),
-        None => format!("Meeting · {when}"),
-    };
-    app.db.upsert_note(Note { id: None, title, body, updated_at: None, kind: "meeting".into() })
+    draft.save(&app.db, body)
 }
 
 #[cfg(test)]
@@ -580,7 +763,7 @@ mod tests {
         let chunks = feed(&mut t, &mic, None);
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].1.is_none());
-        let (rest, them) = t.finish(tone(0.2), Vec::new());
+        let [(rest, them)] = t.finish(tone(0.2), Vec::new()).try_into().unwrap();
         assert!(them.is_none());
         assert_eq!(chunks[0].0.len() + rest.len(), mic.len() + RATE / 5);
     }
@@ -611,7 +794,7 @@ mod tests {
         assert_eq!((&me[..], &them[..]), (&mic[..me.len()], &other[..me.len()]));
         assert!(speech_onset(them) < speech_onset(me));
         // Stopping keeps the last moments of both sources, the shorter padded with silence.
-        let (me, them) = t.finish(tone(0.3), tone(1.0));
+        let [(me, them)] = t.finish(tone(0.3), tone(1.0)).try_into().unwrap();
         let them = them.unwrap();
         assert_eq!(me.len(), them.len());
         assert!(!audio::is_silent(&me) && !audio::is_silent(&them));
@@ -625,6 +808,62 @@ mod tests {
         let chunks = feed(&mut t, &quiet(12.0), Some(&other));
         assert_eq!(chunks.len(), 1);
         assert!(audio::is_silent(&chunks[0].0) && !audio::is_silent(chunks[0].1.as_ref().unwrap()), "only Them speaks");
+    }
+
+    #[test]
+    fn audio_piled_up_behind_a_slow_provider_is_cut_into_chunks() {
+        let mut t = Timeline::new(true);
+        let mic = [tone(20.0), quiet(1.0), tone(49.0)].concat();
+        let first = t.push(mic.clone(), quiet(70.0)).unwrap();
+        assert_eq!(first.0.len(), (20.5 * RATE as f64) as usize, "cut in the last pause");
+        let rest = t.finish(Vec::new(), Vec::new());
+        assert!(rest.iter().all(|(me, them)| me.len() <= CHUNK_MAX && them.as_ref().unwrap().len() == me.len()));
+        assert_eq!([first].into_iter().chain(rest).flat_map(|(me, _)| me).collect::<Vec<_>>(), mic, "nothing lost or repeated");
+    }
+
+    #[test]
+    fn missed_audio_is_marked_and_filled_in_later() {
+        let mut missed = Missed::default();
+        let (me, them) = (missed.keep(&quiet(28.0)), missed.keep(&quiet(28.0)));
+        assert_eq!(chunk_turns(Some(me.clone()), Some(them.clone()), true).len(), 2, "not taken for an echo");
+        let (mut t, mut last) = (String::new(), None);
+        append_turn(&mut t, &mut last, Some(Speaker::Me), "Hi.");
+        append_turn(&mut t, &mut last, Some(Speaker::Me), &me);
+        append_turn(&mut t, &mut last, Some(Speaker::Them), &them);
+        assert_eq!(t, "Me: Hi. [not transcribed: 28s, #1]\n\nThem: [not transcribed: 28s, #2]");
+        fill_in(&mut t, &me, Some("How are\n\nyou?"));
+        assert!(missed.any_left(&t));
+        fill_in(&mut t, &them, None);
+        assert_eq!(t, "Me: Hi. How are you?\n\nThem: [no words]");
+        assert!(!missed.any_left(&t));
+
+        for _ in 0..60 {
+            missed.keep(&quiet(30.0));
+        }
+        assert!(missed.chunks.iter().map(|(_, a)| a.len()).sum::<usize>() <= MISSED_MAX, "bounded");
+    }
+
+    #[test]
+    fn a_meeting_cut_off_by_a_crash_is_kept() {
+        let db = crate::db::Db::open(std::path::Path::new(":memory:")).unwrap();
+        let mut draft = Draft::new(note_title("2026-12-01T10:00:00Z", "sales"));
+        let id = draft.save(&db, format!("{IN_PROGRESS}\n\n## Transcript\n\nHello")).unwrap().id.unwrap();
+        assert_eq!(draft.save(&db, format!("{IN_PROGRESS}\n\n## Transcript\n\nHello there")).unwrap().id, Some(id), "one note per meeting");
+        assert!(is_open(id));
+        drop(draft);
+        assert!(!is_open(id));
+        recover_interrupted(&db);
+        let note = db.get_note(id).unwrap().unwrap();
+        assert_eq!(note.body, format!("{CUT_OFF}\n\n## Transcript\n\nHello there"));
+        assert!(note.title.ends_with("· Sales call") && note.kind == "meeting");
+        recover_interrupted(&db);
+        assert_eq!(db.get_note(id).unwrap().unwrap().body, note.body, "only once");
+
+        let mut draft = Draft::new("Meeting".into());
+        let id = draft.save(&db, "a".into()).unwrap().id.unwrap();
+        db.delete_note(id).unwrap();
+        let again = draft.save(&db, "b".into()).unwrap().id.unwrap();
+        assert_eq!(db.get_note(again).unwrap().unwrap().body, "b", "a note that went away is written again");
     }
 
     #[test]

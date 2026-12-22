@@ -327,6 +327,11 @@ fn builtin_defaults() -> impl Iterator<Item = (&'static str, &'static str, &'sta
     BUILTIN_TRANSFORMS.iter().map(|(n, p)| (*n, *p, "replace")).chain(BUILTIN_COPY_ACTIONS.iter().map(|(n, p)| (*n, *p, "copy")))
 }
 
+/// Whether an action is a built-in exactly as seeded.
+pub fn is_stock_action(name: &str, prompt: &str, output: &str) -> bool {
+    builtin_defaults().any(|d| d == (name, prompt, output))
+}
+
 /// The default of the built-in whose `builtin_key` is `key`.
 fn builtin_default(key: &str) -> Option<(&'static str, &'static str, &'static str)> {
     builtin_defaults().find(|(n, _, _)| *n == key)
@@ -1115,6 +1120,14 @@ impl Db {
         }
         n.updated_at = Some(now);
         Ok(n)
+    }
+
+    /// Replaces the start of the meeting notes that begin with `from`; returns how many did.
+    pub fn replace_meeting_heading(&self, from: &str, to: &str) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE notes SET body = ?2 || substr(body, length(?1) + 1) WHERE kind = 'meeting' AND substr(body, 1, length(?1)) = ?1",
+            params![from, to],
+        )?)
     }
 
     pub fn delete_note(&self, id: i64) -> Result<()> {

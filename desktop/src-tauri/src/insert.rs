@@ -14,6 +14,8 @@ use std::time::Duration;
 
 enum Saved {
     Text(String),
+    Html { html: String, text: String },
+    Files(Vec<std::path::PathBuf>),
     Image(arboard::ImageData<'static>),
 }
 
@@ -60,6 +62,14 @@ fn set_transient(c: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::
     c.set().exclude_from_history().text(text.to_string())
 }
 
+/// Without the page arboard puts around HTML on macOS, or every dictation would add another.
+fn unwrapped(html: String) -> String {
+    html.strip_prefix(r#"<html><head><meta http-equiv="content-type" content="text/html; charset=utf-8"></head><body>"#)
+        .and_then(|h| h.strip_suffix("</body></html>"))
+        .map(String::from)
+        .unwrap_or(html)
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -81,6 +91,8 @@ fn restore_clipboard(clipboard: &Clipboard, saved: Saved) {
     use arboard::SetExtLinux;
     let _ = with_clipboard(clipboard, |c| match saved {
         Saved::Text(t) => set_transient(c, &t),
+        Saved::Html { html, text } => c.set().exclude_from_history().html(html, Some(text)),
+        Saved::Files(paths) => c.set().exclude_from_history().file_list(&paths),
         Saved::Image(i) => c.set().exclude_from_history().image(i),
     });
 }
@@ -94,8 +106,8 @@ fn still_pending(pending: Option<Pending>, current: Option<&str>) -> Option<Save
 fn users_text(pending: Option<&Pending>, current: Option<String>) -> Option<String> {
     match pending {
         Some(p) if current.as_deref() == Some(p.text.as_str()) => match &p.saved {
-            Saved::Text(t) => Some(t.clone()),
-            Saved::Image(_) => None,
+            Saved::Text(t) | Saved::Html { text: t, .. } => Some(t.clone()),
+            Saved::Image(_) | Saved::Files(_) => None,
         },
         _ => current,
     }
@@ -128,11 +140,18 @@ impl Inserter {
         with_clipboard(&self.clipboard, f)
     }
 
-    /// The user's clipboard (text or image) so it can be put back after we use it.
+    /// The user's clipboard so it can be put back after we use it. Files first: they also offer
+    /// their names as text.
     fn save_clipboard(&self) -> Result<Option<Saved>> {
-        self.with_clipboard(|c| match c.get_text() {
-            Ok(t) => Some(Saved::Text(t)),
-            Err(_) => c.get_image().ok().map(Saved::Image),
+        self.with_clipboard(|c| {
+            if let Some(paths) = c.get().file_list().ok().filter(|p| !p.is_empty()) {
+                return Some(Saved::Files(paths));
+            }
+            match (c.get_text(), c.get().html()) {
+                (Ok(text), Ok(html)) if !html.trim().is_empty() => Some(Saved::Html { html: unwrapped(html), text }),
+                (Ok(text), _) => Some(Saved::Text(text)),
+                (Err(_), _) => c.get_image().ok().map(Saved::Image),
+            }
         })
     }
 
@@ -222,26 +241,23 @@ impl Inserter {
         let saved = self.take_users_clipboard()?;
         self.with_clipboard(|c| c.set_text(SENTINEL.to_string()))??;
         sleep(Duration::from_millis(30));
-        send(if ctx.is_terminal { Combo::TerminalCopy } else { Combo::Copy })?;
-        let mut selection = None;
-        for _ in 0..10 {
-            sleep(Duration::from_millis(30));
-            let now = self.with_clipboard(|c| c.get_text().ok())?;
-            if let Some(t) = now.filter(|t| t != SENTINEL) {
-                selection = Some(t);
-                break;
-            }
-        }
+        // Its error is returned only after the user's clipboard is back.
+        let selection = send(if ctx.is_terminal { Combo::TerminalCopy } else { Combo::Copy }).map(|_| {
+            (0..10).find_map(|_| {
+                sleep(Duration::from_millis(30));
+                self.clipboard_text().filter(|t| t != SENTINEL)
+            })
+        });
         match saved {
             Some(old) => self.restore_clipboard(old),
-            // Nothing we can restore (e.g. copied files): just don't leave our marker behind.
+            // Nothing we can restore: just don't leave our marker behind.
             None => {
-                if self.with_clipboard(|c| c.get_text().ok())?.as_deref() == Some(SENTINEL) {
-                    self.with_clipboard(|c| c.clear())?.ok();
+                if self.clipboard_text().as_deref() == Some(SENTINEL) {
+                    let _ = self.with_clipboard(|c| c.clear());
                 }
             }
         }
-        Ok(selection.filter(|s| !s.trim().is_empty()))
+        Ok(selection?.filter(|s| !s.trim().is_empty()))
     }
 
     pub fn press_enter(&self) -> Result<()> {
@@ -357,6 +373,26 @@ pub fn wait_for_keys_released() -> bool {
         CGEventSourceFlagsState(HID_SYSTEM_STATE) & MODIFIERS != 0
             || (0..128).filter(|k| !(54..=63).contains(k)).any(|k| CGEventSourceKeyState(HID_SYSTEM_STATE, k))
     };
+    wait_while(held)
+}
+
+/// X11: the server's own view of the keyboard. Wayland doesn't tell apps which keys are down.
+#[cfg(target_os = "linux")]
+pub fn wait_for_keys_released() -> bool {
+    use x11rb::protocol::xproto::ConnectionExt;
+    if is_wayland() {
+        return false;
+    }
+    let Ok((x11, _)) = x11rb::connect(None) else { return false };
+    wait_while(|| x11.query_keymap().ok().and_then(|r| r.reply().ok()).is_some_and(|r| r.keys.iter().any(|k| *k != 0)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn wait_for_keys_released() -> bool {
+    false
+}
+
+fn wait_while(held: impl Fn() -> bool) -> bool {
     if !held() {
         return false;
     }
@@ -370,11 +406,6 @@ pub fn wait_for_keys_released() -> bool {
     // Let the release reach the focused app first.
     sleep(Duration::from_millis(30));
     true
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn wait_for_keys_released() -> bool {
-    false
 }
 
 /// Whether text can be pasted on Wayland, and if not, what the user has to do.
@@ -404,9 +435,9 @@ pub fn wayland_tools_status() -> ToolsStatus {
     };
     if !has_tool("ydotool") {
         let (problem, fix) = if gnome || wtype.is_some() {
-            ("ydotool isn't installed", format!("{wtype_note}Install ydotool (sudo apt install ydotool), add yourself to the input group (sudo usermod -aG input $USER), {RESTART}."))
+            ("ydotool isn't installed", format!("{wtype_note}Install ydotool (Ubuntu/Debian: sudo apt install ydotool; Fedora: sudo dnf install ydotool), add yourself to the input group (sudo usermod -aG input $USER), {RESTART}."))
         } else {
-            ("No tool to send keys is installed", "Install wtype (sudo apt install wtype), or ydotool on GNOME.".to_string())
+            ("No tool to send keys is installed", "Install wtype (Ubuntu/Debian: sudo apt install wtype; Fedora: sudo dnf install wtype), or ydotool on GNOME.".to_string())
         };
         return ToolsStatus { ready: None, problem: Some(problem.into()), fix: Some(fix) };
     }
@@ -499,6 +530,13 @@ pub fn accessibility_granted(_prompt: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_html_is_not_nested() {
+        let page = |h: &str| format!(r#"<html><head><meta http-equiv="content-type" content="text/html; charset=utf-8"></head><body>{h}</body></html>"#);
+        assert_eq!(unwrapped(page("<b>hi</b>")), "<b>hi</b>");
+        assert_eq!(unwrapped("<p>theirs</p>".into()), "<p>theirs</p>");
+    }
 
     #[test]
     fn a_waiting_restore_keeps_the_users_clipboard() {

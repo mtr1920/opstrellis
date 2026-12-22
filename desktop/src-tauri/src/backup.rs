@@ -509,11 +509,24 @@ fn merge_snippets(c: &Connection, items: &[SnippetItem], write: bool) -> Result<
     Ok(out)
 }
 
-/// Built-in actions are in `transforms` too, so an imported action named like one is skipped.
+/// An action named like a built-in is the user's edit of it (`build`): it replaces one that is still
+/// as shipped, which "Restore default" brings back.
 fn merge_actions(c: &Connection, items: &[ActionItem], write: bool) -> Result<AddSkip> {
     let mut seen = existing_keys(c, "SELECT name FROM transforms WHERE team_id IS NULL")?;
+    let mut stock: HashMap<String, i64> = {
+        let mut stmt = c.prepare("SELECT name, id, prompt, output FROM transforms WHERE team_id IS NULL AND builtin = 1")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().filter(|(name, _, prompt, output)| db::is_stock_action(name, prompt, output)).map(|(name, id, ..)| (key(&name), id)).collect()
+    };
     let mut out = AddSkip::default();
     for it in items {
+        if let Some(id) = stock.remove(&key(&it.name)).filter(|_| !db::is_stock_action(&it.name, &it.prompt, &it.output)) {
+            if write {
+                c.execute("UPDATE transforms SET prompt = ?2, output = ?3 WHERE id = ?1", params![id, it.prompt, it.output])?;
+            }
+            out.add += 1;
+            continue;
+        }
         if !seen.insert(key(&it.name)) {
             out.skip += 1;
             continue;
@@ -659,7 +672,7 @@ fn build(db: &Db, settings: &Settings, include_notes: bool, app_version: &str) -
     let names: HashMap<i64, String> = transforms.iter().filter_map(|t| Some((t.id?, t.name.clone()))).collect();
     let actions: Vec<ActionItem> = transforms
         .into_iter()
-        .filter(|t| !t.builtin)
+        .filter(|t| !t.builtin || !db::is_stock_action(&t.name, &t.prompt, &t.output))
         .filter_map(|t| kept(action_item(ActionItem { name: t.name, prompt: t.prompt, output: t.output }), &mut skipped))
         .collect();
     let notes = if include_notes {
@@ -869,13 +882,29 @@ mod tests {
     }
 
     #[test]
-    fn built_in_action_names_are_skipped() {
-        let db = temp_db();
-        let json = file(json!({ "actions": [
-            { "name": "Polish", "prompt": "mine", "output": "replace" }, { "name": " summarize ", "prompt": "mine", "output": "replace" }
-        ] }));
-        assert_eq!(import_lib(&db, &json, false).unwrap().actions, AddSkip { add: 0, skip: 2 });
-        assert_eq!(db.list_transforms().unwrap().iter().filter(|t| !t.builtin).count(), 0);
+    fn edited_built_in_actions_are_backed_up() {
+        let polish = |db: &Db| db.list_transforms().unwrap().into_iter().find(|t| t.name == "Polish").unwrap();
+        let edit = |db: &Db, prompt: &str| db.upsert_transform(db::Transform { prompt: prompt.into(), ..polish(db) }).unwrap();
+        let from = temp_db();
+        edit(&from, "mine");
+        let (json, result) = build(&from, &Settings::default(), false, "1.0.0").unwrap();
+        assert_eq!((result.actions, result.skipped), (1, 0), "only the edited one");
+
+        let to = temp_db();
+        assert_eq!(import_lib(&to, &json, false).unwrap().actions, AddSkip { add: 1, skip: 0 });
+        assert_eq!(polish(&to).prompt, "mine");
+        assert_eq!(to.list_transforms().unwrap().len(), from.list_transforms().unwrap().len(), "the built-in itself, not a second one");
+        edit(&to, "edited here");
+        assert_eq!(import_lib(&to, &json, false).unwrap().actions, AddSkip { add: 0, skip: 1 });
+        assert_eq!(polish(&to).prompt, "edited here", "an edit made here stays");
+
+        let (from, to) = (temp_db(), temp_db());
+        from.upsert_transform(db::Transform { output: "copy".into(), ..polish(&from) }).unwrap();
+        let (copies, result) = build(&from, &Settings::default(), false, "1.0.0").unwrap();
+        assert_eq!(result.actions, 1, "only where its result goes was changed");
+        assert_eq!(import_lib(&to, &copies, false).unwrap().actions.add, 1);
+        assert_eq!(polish(&to).output, "copy");
+        assert_eq!(import_lib(&to, &json, false).unwrap().actions, AddSkip { add: 0, skip: 1 }, "that is an edit too");
     }
 
     #[test]

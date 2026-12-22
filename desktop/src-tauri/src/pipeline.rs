@@ -380,7 +380,8 @@ impl App {
     fn watch_hands_free(self: &Arc<Self>, id: u64) {
         let app = self.clone();
         std::thread::spawn(move || {
-            let (mut checked, mut last_speech) = (0usize, Instant::now());
+            let mut vad = crate::vad::Vad::new();
+            let (mut checked, mut heard, mut last_speech) = (0usize, 0usize, Instant::now());
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let mut guard = app.session.lock().unwrap();
@@ -388,11 +389,13 @@ impl App {
                 let fresh = {
                     let buffer = s.recording.buffer();
                     let b = buffer.lock().unwrap_or_else(|e| e.into_inner());
-                    let fresh = b.get(checked..).map(|new| !audio::is_silent(new));
+                    let loud = b.get(checked..).is_some_and(|new| !audio::is_silent(new));
                     checked = b.len();
-                    fresh
+                    vad.feed(&b);
+                    loud || vad.heard_until() > heard
                 };
-                if fresh == Some(true) {
+                heard = vad.heard_until();
+                if fresh {
                     last_speech = Instant::now();
                 }
                 if hands_free_expired(s.pressed_at.elapsed(), last_speech.elapsed()) {
@@ -653,24 +656,23 @@ impl App {
         let Session { mode, recording, stream, ctx, providers, segments, answers, .. } = s;
         // However this ends without an answer sent, the question's time runs on (`ask::expired`).
         let _attempt = answers.map(|question| crate::ask::QUESTIONS.attempt(question));
+        let interrupted = recording.interrupted();
         let audio = tokio::task::spawn_blocking(move || recording.stop()).await?;
+        let interrupted = interrupted.load(std::sync::atomic::Ordering::SeqCst);
         let stop_ms = stopped.elapsed().as_millis();
         let audio_ms = audio::duration_ms(&audio);
         // Debugging aid in debug builds: OPSTRELLIS_DUMP_AUDIO=/some/dir saves the last recording as last.wav.
         if let Some(dir) = std::env::var("OPSTRELLIS_DUMP_AUDIO").ok().filter(|_| cfg!(debug_assertions)) {
             let _ = std::fs::write(std::path::Path::new(&dir).join("last.wav"), audio::to_wav(&audio));
         }
-        // Loud enough is speech as before; only what reads as silence is checked for quiet speech.
-        let heard = !audio::is_silent(&audio) || {
-            let quiet = audio.clone();
-            tokio::task::spawn_blocking(move || crate::vad::has_speech(&quiet)).await.unwrap_or(false)
-        };
+        let recorded = audio.clone();
+        let heard = tokio::task::spawn_blocking(move || crate::vad::heard(&recorded)).await.unwrap_or(true);
         if !heard {
             if let Some((_, t)) = stream {
                 t.abort();
             }
             log::info!("no speech detected ({audio_ms} ms)");
-            self.outcome("warn", "No speech heard. Check your microphone.");
+            self.outcome("warn", if interrupted { "The microphone disconnected before any speech was heard." } else { "No speech heard. Check your microphone." });
             return Ok(());
         }
         let settings = self.settings();
@@ -775,6 +777,7 @@ impl App {
             match (sent, copied, warning) {
                 _ if !allowed && copied => self.outcome("warn", "Voice questions are off, so nothing was sent to the agent. Your answer is on the clipboard."),
                 _ if !allowed => self.outcome("warn", "Voice questions are off, so nothing was sent to the agent. Your answer is in History."),
+                (true, ..) if interrupted => self.outcome("warn", "Sent to the agent. The microphone disconnected for a moment, so some words may be missing."),
                 (true, _, None) => self.outcome("ok", "Sent to the agent"),
                 (true, _, Some(_)) => self.outcome("warn", "Sent to the agent, without AI polish"),
                 (false, true, _) => self.outcome("warn", "The agent stopped waiting, so your answer is on the clipboard."),
@@ -785,6 +788,7 @@ impl App {
             return Ok(());
         }
 
+        let warning = warning.or_else(|| interrupted.then(|| "The microphone disconnected for a moment, so some words may be missing.".to_string()));
         let ins = self.clone();
         let (t, c, method, restore, delay) =
             (final_text.clone(), ctx.clone(), settings.insertion.method.clone(), settings.insertion.restore_clipboard, settings.insertion.paste_delay_ms);
@@ -1368,17 +1372,16 @@ pub async fn transcribe_with_fallback<'a>(
     let mut empty = None;
     for p in providers {
         let started = Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(45), p.transcribe(&req)).await;
+        let result = p.transcribe_long(&req, Duration::from_secs(45)).await;
         log::debug!("{} batch attempt took {} ms", p.label(), started.elapsed().as_millis());
         match result {
-            Ok(Ok(text)) if !text.trim().is_empty() => return Ok((text, p)),
+            Ok(text) if !text.trim().is_empty() => return Ok((text, p)),
             // Nothing recognized (e.g. Azure NoMatch, wrong-language local model): try the next.
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 empty.get_or_insert(p);
                 continue;
             }
-            Ok(Err(e)) => errors.push(format!("{}: {e:#}", p.label())),
-            Err(_) => errors.push(format!("{}: timed out", p.label())),
+            Err(e) => errors.push(format!("{}: {e:#}", p.label())),
         }
         log::warn!("transcription failed: {}", errors.last().unwrap());
     }

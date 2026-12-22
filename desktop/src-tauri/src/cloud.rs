@@ -118,6 +118,7 @@ pub async fn status(app: &App) -> CloudStatus {
         }
         Ok(r) if r.status().as_u16() == 401 => {
             let _ = app.secrets.delete("cloud");
+            let _ = app.db.clear_usage();
             let _ = crate::team::clear(app);
             CloudStatus::default()
         }
