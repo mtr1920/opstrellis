@@ -819,7 +819,7 @@ fn export_backup(app: State, include_notes: bool) -> Res<backup::ExportResult> {
 /// Validates a backup file and reports what importing it would do; changes nothing.
 #[tauri::command]
 fn preview_backup(app: State, json: String) -> Res<backup::Summary> {
-    backup::preview(&app.db, &json).map_err(|e| format!("{e:#}"))
+    backup::preview(&app.db, &json, &app.settings().auto_transforms).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

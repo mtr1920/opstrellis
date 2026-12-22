@@ -55,14 +55,16 @@ impl Secrets {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        // First, so a locked keychain can't keep the unencrypted copy around.
+        self.update_file(|m| {
+            m.remove(id);
+        })?;
         if let Some(e) = self.keychain.then(|| keyring::Entry::new(SERVICE, id).ok()).flatten() {
             let deleted = e.delete_credential();
             // macOS reports no error when it refuses, so read it back.
             anyhow::ensure!(is_gone(&e.get_password()), "The key may still be in the system keychain{}",deleted.err().map(|e| format!(": {e}")).unwrap_or_default());
         }
-        self.update_file(|m| {
-            m.remove(id);
-        })
+        Ok(())
     }
 
     /// Whether any key had to be saved in the file because the keychain was unavailable.

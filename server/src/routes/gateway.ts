@@ -145,12 +145,12 @@ gateway.post(
           let lastError = 'no provider is configured for this model and language';
           let busy: ApiError | null = null;
           const { sttAttemptMs, sttLastMinMs } = config.upstream;
-          const attemptMs = sttAttemptMs + Math.round(duration * 20); // a long clip takes a healthy provider longer
+          const extraMs = Math.round(duration * 20); // a long clip takes a healthy provider longer
           for await (const { model, key, last } of attempts(chain, STT_ADAPTERS)) {
             if (client.aborted) throw clientGone();
             const t0 = Date.now();
             // Earlier candidates always leave the last one its minimum.
-            const budget = last ? Math.max(deadline - t0, sttLastMinMs) : Math.min(attemptMs, deadline - t0 - sttLastMinMs);
+            const budget = last ? Math.max(deadline - t0, sttLastMinMs + extraMs) : Math.min(sttAttemptMs + extraMs,deadline - t0 - sttLastMinMs);
             if (budget <= 0) continue;
             try {
               const r = await STT_ADAPTERS[model.provider]!({
@@ -249,7 +249,8 @@ gateway.post('/chat/completions', jsonBodyLimit(1024 * 1024), async (c) => {
         } catch (e) {
           lastError = `${model.id}: ${(e as Error).message}`;
           console.warn(`llm fallback: ${lastError}`);
-          await recordGatewayEvent(user, { model, status: 'error', latencyMs: Date.now() - t0 });
+          // Our limit cut the call off after the provider had the prompt, so the prompt counts.
+          await recordGatewayEvent(user, { model, status: 'error', latencyMs: Date.now() - t0, inputTokens: signal.aborted ? inputTokens : 0 });
         }
       }
       console.warn(`llm failed: ${lastError}`);

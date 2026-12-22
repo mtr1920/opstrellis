@@ -288,9 +288,10 @@ Gateway (base URL `https://host/v1`, the API token is the "OpenAI key"):
   other than `en`/`en-*` leaves it out, and ends in `502` when no other model is left.
 - Upstream time limits: a speech model with another after it gets 20 s, plus 1.2 s per minute of audio;
   the whole chain has 40 s from when the request arrives, and the last model gets what is left (at
-  least 10 s). A chat model with another after it gets 5 to 20 s, by the length of the request, and the
-  last one 60 s. When the client disconnects, no further model is tried; a call already running is
-  finished and counted, since the provider charges for it.
+  least 10 s, plus the same per minute). A chat model with another after it gets 5 to 20 s, by the
+  length of the request, and the last one 60 s. When the client disconnects, no further model is tried;
+  a call already running is finished and counted, since the provider charges for it. So is the prompt of
+  a chat call that runs into its limit. Speech that fails is never billed.
 - `POST /v1/chat/completions` OpenAI body with `stream: false`; returns an OpenAI chat completion. Only `model`,
   `messages`, `temperature`, `top_p`, `max_tokens` (capped at 4096 and the remaining token allowance), `stop` and
   `response_format` are forwarded, with `n: 1`.

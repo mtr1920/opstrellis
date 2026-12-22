@@ -127,10 +127,12 @@ describe('upstream time budgets', () => {
     Object.assign(config.upstream, { llmAttemptMs: 200, llmLastMs: 5000 });
     replies['/v1/messages'] = { after: 500, body: { content: [{ type: 'text', text: 'hello' }], usage: { input_tokens: 1, output_tokens: 1 } } };
     await chain('openai/gpt-6-luna', 'anthropic/claude-haiku-5-5');
-    const { token } = await userWithToken();
+    const { token, user } = await userWithToken();
     const res = await req('/v1/chat/completions', { token, json: chatBody('openai/gpt-6-luna') });
     expect(res.status).toBe(200);
     expect(res.headers.get('x-opstrellis-model')).toBe('anthropic/claude-haiku-5-5');
+    const events = await db.select().from(usageEvents).where(eq(usageEvents.userId, user.id));
+    expect(events.find((e) => e.status === 'error')!.inputTokens, 'the prompt of the call that was cut off counts').toBeGreaterThan(0);
   });
 });
 
