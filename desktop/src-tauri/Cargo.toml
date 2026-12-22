@@ -68,4 +68,4 @@ gtk = "0.18"
 x11rb = "0.13"
 cpal = { version = "0.18", features = ["pulseaudio"] }
 # The XDG GlobalShortcuts portal (Wayland shortcuts); already used by the single-instance plugin.
-zbus = "5"
+zbus = "6"
