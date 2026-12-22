@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Headless Linux desktop for E2E: Xvfb + openbox + PulseAudio virtual microphone ("vmic").
 # Usage: source e2e/env.sh
 export DISPLAY=:99

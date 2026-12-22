@@ -181,6 +181,11 @@ pub fn has_speech(audio: &[i16]) -> bool {
     !vad.segments().is_empty()
 }
 
+/// Whether a recording is worth transcribing: loud enough, or quiet speech (a low-gain microphone).
+pub fn heard(audio: &[i16]) -> bool {
+    !crate::audio::is_silent(audio) || has_speech(audio)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

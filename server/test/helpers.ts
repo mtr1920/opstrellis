@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createApp } from '../src/app.js';
 import { db, sql } from '../src/db/index.js';
+import { models } from '../src/db/schema.js';
 import { seedCatalog } from '../src/db/seed.js';
 
 export const app = createApp();
@@ -57,6 +58,9 @@ export async function userWithToken(email?: string) {
 export async function resetDb() {
   await sql`truncate users, sessions, api_tokens, device_codes, usage_events, models, provider_keys, orgs cascade`;
   await seedCatalog();
+  // More models of one provider, to test fallback within it.
+  const more = (name: string, fallbackOrder: number) => ({ id: `openai/${name}`, kind: 'stt' as const, provider: 'openai', upstreamModel: name, displayName: name, pricePerMinUsd: 0.02, costPerMinUsd: 0.006, fallbackOrder });
+  await db.insert(models).values([more('gpt-4o-transcribe', 30), more('whisper-1', 60)]).onConflictDoNothing();
 }
 
 export { db, sql };

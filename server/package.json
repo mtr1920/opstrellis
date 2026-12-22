@@ -20,9 +20,9 @@
     "fetch-model": "sh scripts/fetch-model.sh"
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.5",
+    "@hono/node-server": "^2.1.13",
     "drizzle-orm": "^0.45.4",
-    "hono": "^4.13.13",
+    "hono": "^4.13.28",
     "postgres": "^3.4.9",
     "sherpa-onnx-node": "^1.13.8",
     "stripe": "^23.0.0",
@@ -40,7 +40,7 @@
     "react-dom": "^19.3.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.3.4",
+    "vite": "^8.4.5",
     "vitest": "^5.0.4"
   }
 }

@@ -171,20 +171,22 @@ describe('admission before the upload is read', () => {
 
   it('drains a stalled early-rejected upload only until the deadline, and at most 3 at a time per user', async () => {
     const saved = config.uploadDrainMs;
-    config.uploadDrainMs = 600;
+    config.uploadDrainMs = 3000;
     try {
       const { token, user } = await userWithToken();
       await seedManaged(user.id, 15 * 60);
       const t0 = Date.now();
+      let settled = 0;
       const stalled = [stalledUpload(token), stalledUpload(token), stalledUpload(token)];
+      for (const s of stalled) void s.res.then(() => settled++);
       await new Promise((r) => setTimeout(r, 50));
-      // a fourth is answered at once, without draining
+      // a fourth is answered without draining: before any of the three, which wait for the deadline
       const fourth = stalledUpload(token);
       expect((await fourth.res).status).toBe(402);
-      expect(Date.now() - t0).toBeLessThan(400);
+      expect(settled).toBe(0);
       // the three that declared a body and sent nothing are answered at the deadline
       expect((await Promise.all(stalled.map((s) => s.res))).map((r) => r.status)).toEqual([402, 402, 402]);
-      expect(Date.now() - t0).toBeGreaterThanOrEqual(550);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(2900);
     } finally {
       config.uploadDrainMs = saved;
     }
@@ -248,7 +250,7 @@ describe('admission before the upload is read', () => {
 describe('fallback', () => {
   it('skips an upstream with no key configured and falls back to local', async () => {
     const { token, user } = await userWithToken();
-    const res = await transcribe(token, { model: 'openai/gpt-4o-mini-transcribe', response_format: 'verbose_json' });
+    const res = await transcribe(token, { model: 'openai/gpt-transcribe', response_format: 'verbose_json' });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.model).toBe('local/moonshine-tiny-en');
@@ -260,13 +262,13 @@ describe('fallback', () => {
     await setProviderKey('openai', 'sk-test-not-a-real-key');
     process.env.OPENAI_BASE_URL = 'http://127.0.0.1:9/v1'; // nothing listens here
     const { token, user } = await userWithToken();
-    const res = await transcribe(token, { model: 'openai/gpt-4o-mini-transcribe' });
+    const res = await transcribe(token, { model: 'openai/gpt-transcribe' });
     expect(res.status).toBe(200);
     expect(res.headers.get('x-opstrellis-model')).toBe('local/moonshine-tiny-en');
     const events = await eventsOf(user.id);
     const failed = events.filter((e) => e.status === 'error');
     // every OpenAI model in the chain is tried (same unreachable host), none is billed
-    expect(failed.map((e) => e.model).sort()).toEqual(['openai/gpt-4o-mini-transcribe', 'openai/gpt-4o-transcribe', 'openai/whisper-1']);
+    expect(failed.map((e) => e.model).sort()).toEqual(['openai/gpt-4o-transcribe', 'openai/gpt-transcribe', 'openai/whisper-1']);
     expect(failed.every((e) => e.audioSeconds === 0 && e.billedUsd === 0)).toBe(true);
     expect(events.filter((e) => e.status === 'ok').map((e) => e.model)).toEqual(['local/moonshine-tiny-en']);
   });
@@ -275,7 +277,7 @@ describe('fallback', () => {
     await setProviderKey('openai', 'sk-test-not-a-real-key');
     await db.update(providerKeys).set({ ciphertext: Buffer.alloc(40, 7).toString('base64') }).where(eq(providerKeys.provider, 'openai'));
     const { token } = await userWithToken();
-    const res = await transcribe(token, { model: 'openai/gpt-4o-mini-transcribe' });
+    const res = await transcribe(token, { model: 'openai/gpt-transcribe' });
     expect(res.status).toBe(200);
     expect(res.headers.get('x-opstrellis-model')).toBe('local/moonshine-tiny-en');
   });
@@ -306,7 +308,7 @@ describe('fallback', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const { token } = await userWithToken();
-      const res = await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] } });
+      const res = await req('/v1/chat/completions', { token, json: { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] } });
       expect(res.status).toBe(502);
       const lines = warn.mock.calls.map((c) => String(c[0]));
       expect(lines.filter((l) => l.startsWith('llm failed:'))).toHaveLength(1);
@@ -509,6 +511,6 @@ describe('gateway validation', () => {
     const res = await (await req('/v1/models', { token })).json();
     expect(res.object).toBe('list');
     expect(res.data.map((m: any) => m.id)).toContain('local/moonshine-tiny-en');
-    expect(res.data.find((m: any) => m.id === 'openai/gpt-4o-mini')).toMatchObject({ object: 'model', owned_by: 'openai', kind: 'llm' });
+    expect(res.data.find((m: any) => m.id === 'openai/gpt-6-luna')).toMatchObject({ object: 'model', owned_by: 'openai', kind: 'llm' });
   });
 });

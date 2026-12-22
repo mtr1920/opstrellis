@@ -106,6 +106,9 @@ impl Client {
         let model = self.model.to_lowercase();
         if base == OPENAI_BASE && (model.starts_with("gpt-5") || model.starts_with("gpt-6") || model.starts_with('o')) {
             body["reasoning_effort"] = json!("none");
+        } else if model.contains("gpt-oss") {
+            // Always reasons; Groq, Cerebras and others default to more of it.
+            body["reasoning_effort"] = json!("low");
         }
         if base.starts_with("https://api.deepseek.com") {
             body["thinking"] = json!({ "type": "disabled" });
@@ -129,7 +132,7 @@ impl Client {
                 r => r?,
             }
         };
-        v.pointer("/choices/0/message/content").and_then(Value::as_str).map(String::from).ok_or_else(|| anyhow!("llm: empty response"))
+        openai_text(&v)
     }
 
     /// A local instruction model. A cleanup model (or none downloaded) can't do this.
@@ -147,32 +150,69 @@ impl Client {
         let base = self.base_url.as_deref().filter(|b| !b.trim().is_empty()).unwrap_or(ANTHROPIC_BASE).trim_end_matches('/');
         crate::endpoint::check(base)?;
         let key = self.key.as_deref().ok_or_else(|| anyhow!("No Anthropic API key set"))?;
-        let messages = json!([{ "role": "user", "content": user }]);
         let post = |body: Value| {
             let rb = HTTP.post(format!("{base}/v1/messages")).timeout(timeout).header("x-api-key", key).header("anthropic-version", "2023-06-01").json(&body);
             async move { check("anthropic", send(rb).await?).await?.json::<Value>().await.map_err(anyhow::Error::from) }
         };
-        // Newer models refuse sampling settings.
-        let bare = json!({ "model": self.model, "max_tokens": 4096, "system": system, "messages": messages });
-        let v = if refuses_options(base, &self.model) {
-            post(bare).await?
-        } else {
-            match post(json!({ "model": self.model, "max_tokens": 4096, "temperature": 0.2, "system": system, "messages": messages })).await {
-                Err(e) if rejected_option(&e) => {
-                    remember_refusal(base, &self.model);
-                    post(bare).await?
+        // Newer models refuse sampling settings, and the newest refuse to answer without thinking.
+        let no_thinking = format!("{} thinking", self.model);
+        let mut refused = if refuses_options(base, &no_thinking) { 2 } else { refuses_options(base, &self.model) as u8 };
+        let v = loop {
+            match post(anthropic_body(&self.model, system, user, refused)).await {
+                Err(e) if refused < 2 && rejected_option(&e) => {
+                    remember_refusal(base, if refused == 0 { &self.model } else { &no_thinking });
+                    refused += 1;
                 }
-                r => r?,
+                r => break r?,
             }
         };
-        anthropic_text(&v).ok_or_else(|| anyhow!("anthropic: empty response"))
+        anthropic_text(&v)
     }
 }
 
+/// Cleanup waits on the answer, so thinking is off, or as little as possible for a model that always
+/// thinks. `refused`: how many of the optional settings the model turned down (`rejected_option`).
+fn anthropic_body(model: &str, system: &str, user: &str, refused: u8) -> Value {
+    let mut body = json!({ "model": model, "max_tokens": 4096, "system": system, "messages": [{ "role": "user", "content": user }] });
+    if refused == 0 {
+        body["temperature"] = json!(0.2);
+    }
+    if refused < 2 {
+        body["thinking"] = json!({ "type": if model.starts_with("claude-sonnet-5-5") { "between_tools" } else { "disabled" } });
+    } else {
+        body["output_config"] = json!({ "effort": "low" });
+    }
+    body
+}
+
+/// Pasting half an answer over the user's text would lose the rest of it, so it counts as a failure.
+fn cut_off() -> anyhow::Error {
+    anyhow!("The AI's answer was cut off because it was too long")
+}
+
+fn openai_text(v: &Value) -> Result<String> {
+    match v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+        Some("length") => return Err(cut_off()),
+        Some("content_filter") => return Err(anyhow!("The AI declined to answer")),
+        _ => {}
+    }
+    v.pointer("/choices/0/message/content").and_then(Value::as_str).map(String::from).ok_or_else(|| anyhow!("llm: empty response"))
+}
+
 /// The answer's first text block: newer models may start with a thinking block.
-fn anthropic_text(v: &Value) -> Option<String> {
+fn anthropic_text(v: &Value) -> Result<String> {
+    match v.get("stop_reason").and_then(Value::as_str) {
+        Some("max_tokens" | "model_context_window_exceeded") => return Err(cut_off()),
+        Some("refusal") => return Err(anyhow!("The AI declined to answer")),
+        _ => {}
+    }
     let text = |b: &&Value| b.get("type").and_then(Value::as_str).is_none_or(|t| t == "text") && b.get("text").is_some();
-    v.get("content")?.as_array()?.iter().find(text)?.get("text")?.as_str().map(String::from)
+    v.get("content")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.iter().find(text))
+        .and_then(|b| b["text"].as_str())
+        .map(String::from)
+        .ok_or_else(|| anyhow!("anthropic: empty response"))
 }
 
 fn tone_rule(tone: &str) -> &'static str {
@@ -301,7 +341,40 @@ pub fn accept_cleanup(input: &str, output: &str, rewrite: bool) -> bool {
     if rewrite {
         return o > 0 && o <= i * 3 + 200;
     }
-    o > 0 && o <= i * 2 + 80 && !(i > 40 && o < i / 4)
+    o > 0 && o <= i * 2 + 80 && !(i > 40 && o < i / 4) && says_the_same(input, output)
+}
+
+/// Whether at least half the words of a cleanup were said. A model that carries out the dictation
+/// ("translate this to French …") instead of cleaning it up can stay within the length limits.
+/// Numbers get rewritten and some scripts have no spaces, so only Latin, Greek and Cyrillic words
+/// count, in a script the dictation uses. Spoken words may be joined ("use effect", `useEffect`).
+fn says_the_same(input: &str, output: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.replace(['\'', '’'], "")
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphabetic() && c < '\u{530}'))
+            .map(String::from)
+            .collect()
+    };
+    let (said, written) = (words(input), words(output));
+    let script = |w: &String| w.chars().next().map(|c| (c >= '\u{370}') as u8 + (c >= '\u{400}') as u8);
+    let written: Vec<String> = written.into_iter().filter(|w| said.iter().any(|s| script(s) == script(w))).collect();
+    let joined = |w: &str| {
+        (0..said.len()).any(|i| {
+            let mut rest = w;
+            for s in &said[i..] {
+                match rest.strip_prefix(s.as_str()) {
+                    Some("") => return true,
+                    Some(r) => rest = r,
+                    None => return false,
+                }
+            }
+            false
+        })
+    };
+    let kept = written.iter().filter(|w| joined(w)).count();
+    said.len() < 4 || written.len() < 4 || kept * 2 >= written.len()
 }
 
 /// The first of the user's dictionary terms that was said (it is in `input`) but is missing from a
@@ -436,6 +509,14 @@ mod tests {
         assert!(accept_cleanup("um so lets meet at two actually three", "So let's meet at 3.", false));
         assert!(!accept_cleanup("what is the capital of france", &"The capital of France is Paris. ".repeat(10), false));
         assert!(!accept_cleanup("a reasonably long dictated paragraph about the quarterly plan and goals", "Ok.", false));
+        let ask = "Translate this to French. The weather is nice today.";
+        assert!(!accept_cleanup(ask, "Le temps est nice aujourd'hui.", false), "carried out instead of cleaned up");
+        assert!(accept_cleanup(ask, "Le temps est beau aujourd'hui.", true));
+        assert!(accept_cleanup("send it to emily dot carter at example dot com it costs two hundred dollars", "Send it to emily.carter@example.com. It costs $200.", false));
+        assert!(accept_cleanup("use effect use state use ref and use memo", "`useEffect`, `useState`, `useRef`, and `useMemo`", false));
+        assert!(accept_cleanup("privet kak dela segodnya vecherom", "Привет, как дела сегодня вечером?", false));
+        assert!(!accept_cleanup("переведи это на французский погода сегодня хорошая", "Вот перевод вашего текста на другой язык, пожалуйста", false));
+        assert!(accept_cleanup("今天天气很好我们去公园吧", "今天天气很好，我们去公园吧。", false));
         // A rewrite may shorten a lot or grow (bullets), within bounds.
         assert!(accept_cleanup("a reasonably long dictated paragraph about the quarterly plan and goals", "- Q3 plan", true));
         assert!(!accept_cleanup("short", &"x".repeat(300), true));
@@ -519,8 +600,31 @@ mod tests {
         remember_refusal("https://srv.example/v1", "m1");
         assert!(refuses_options("https://srv.example/v1", "m1") && !refuses_options("https://srv.example/v1", "m2"));
         let thinking_first = json!({ "content": [{ "type": "thinking", "thinking": "hm" }, { "type": "text", "text": "Meet at 3." }] });
-        assert_eq!(anthropic_text(&thinking_first).as_deref(), Some("Meet at 3."));
-        assert_eq!(anthropic_text(&json!({ "content": [] })), None);
+        assert_eq!(anthropic_text(&thinking_first).unwrap(), "Meet at 3.");
+        assert!(anthropic_text(&json!({ "content": [] })).is_err());
+    }
+
+    #[test]
+    fn anthropic_answers_without_thinking_where_it_can() {
+        let body = |model, refused| anthropic_body(model, "sys", "hi", refused);
+        assert_eq!(body("claude-haiku-5-5", 0)["thinking"]["type"], "disabled");
+        assert_eq!(body("claude-sonnet-5-5", 0)["thinking"]["type"], "between_tools");
+        let no_sampling = body("claude-haiku-5-5", 1);
+        assert!(no_sampling.get("temperature").is_none() && no_sampling["thinking"]["type"] == "disabled", "one refused setting doesn't turn thinking on");
+        let always_thinks = body("claude-sonnet-5-6", 2);
+        assert!(always_thinks.get("thinking").is_none() && always_thinks["output_config"]["effort"] == "low");
+    }
+
+    #[test]
+    fn cut_off_answers_are_errors() {
+        let openai = |reason: &str| openai_text(&json!({ "choices": [{ "finish_reason": reason, "message": { "content": "Meet at" } }] }));
+        assert_eq!(openai("stop").unwrap(), "Meet at");
+        assert!(openai("length").unwrap_err().to_string().contains("cut off"));
+        assert_eq!(openai_text(&json!({ "choices": [{ "message": { "content": "Hi" } }] })).unwrap(), "Hi", "servers that give no reason");
+        let anthropic = |reason: &str| anthropic_text(&json!({ "stop_reason": reason, "content": [{ "type": "text", "text": "Meet at" }] }));
+        assert_eq!(anthropic("end_turn").unwrap(), "Meet at");
+        assert!(anthropic("max_tokens").unwrap_err().to_string().contains("cut off"));
+        assert!(anthropic("refusal").is_err());
     }
 
     #[test]

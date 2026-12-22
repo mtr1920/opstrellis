@@ -36,6 +36,13 @@
       "when": 1794428071666,
       "tag": "0004_library_size",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797949260986,
+      "tag": "0005_panoramic_kingpin",
+      "breakpoints": true
     }
   ]
 }

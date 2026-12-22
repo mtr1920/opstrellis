@@ -509,11 +509,26 @@ fn merge_snippets(c: &Connection, items: &[SnippetItem], write: bool) -> Result<
     Ok(out)
 }
 
-/// Built-in actions are in `transforms` too, so an imported action named like one is skipped.
-fn merge_actions(c: &Connection, items: &[ActionItem], write: bool) -> Result<AddSkip> {
+/// An action named like a built-in is the user's edit of it (`build`): it replaces one that is still
+/// as shipped, which "Restore default" brings back. Not one in `auto` (it runs after dictations), and
+/// the ids replaced are returned: no prompt from a file may run by itself.
+fn merge_actions(c: &Connection, items: &[ActionItem], auto: &HashMap<String, i64>, write: bool) -> Result<(AddSkip, Vec<i64>)> {
     let mut seen = existing_keys(c, "SELECT name FROM transforms WHERE team_id IS NULL")?;
-    let mut out = AddSkip::default();
+    let mut stock: HashMap<String, i64> = {
+        let mut stmt = c.prepare("SELECT name, id, prompt, output FROM transforms WHERE team_id IS NULL AND builtin = 1")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().filter(|(name, id, prompt, output)| db::is_stock_action(name, prompt, output) && !auto.values().any(|a| a == id)).map(|(name, id, ..)| (key(&name), id)).collect()
+    };
+    let (mut out, mut replaced) = (AddSkip::default(), Vec::new());
     for it in items {
+        if let Some(id) = stock.remove(&key(&it.name)).filter(|_| !db::is_stock_action(&it.name, &it.prompt, &it.output)) {
+            if write {
+                c.execute("UPDATE transforms SET prompt = ?2, output = ?3 WHERE id = ?1", params![id, it.prompt, it.output])?;
+            }
+            out.add += 1;
+            replaced.push(id);
+            continue;
+        }
         if !seen.insert(key(&it.name)) {
             out.skip += 1;
             continue;
@@ -523,7 +538,7 @@ fn merge_actions(c: &Connection, items: &[ActionItem], write: bool) -> Result<Ad
         }
         out.add += 1;
     }
-    Ok(out)
+    Ok((out, replaced))
 }
 
 /// Returns how many notes were (or would be) added: those with the same title and body as an existing one are not.
@@ -548,14 +563,16 @@ fn merge_notes(c: &Connection, items: &[NoteItem], write: bool) -> Result<usize>
 }
 
 /// One transaction: everything is added, or (on any error) nothing. `write: false` only counts.
-/// `action_ids` are the actions that exist before the import.
-fn run(db: &Db, p: &Parsed, action_ids: &HashMap<String, i64>, notes: bool, write: bool) -> Result<Summary> {
-    let settings = p.settings.as_ref().map(|s| detail(s, action_ids)).filter(|d| !d.is_empty());
+/// `action_ids` are the actions that exist before the import; those it replaces are taken out.
+fn run(db: &Db, p: &Parsed, action_ids: &mut HashMap<String, i64>, auto: &HashMap<String, i64>, notes: bool, write: bool) -> Result<Summary> {
     db.in_transaction(|tx| {
+        let (actions, replaced) = merge_actions(tx, &p.actions, auto, write)?;
+        action_ids.retain(|_, id| !replaced.contains(id));
+        let settings = p.settings.as_ref().map(|s| detail(s, action_ids)).filter(|d| !d.is_empty());
         Ok(Summary {
             dictionary: merge_dictionary(tx, &p.dictionary, write)?,
             snippets: merge_snippets(tx, &p.snippets, write)?,
-            actions: merge_actions(tx, &p.actions, write)?,
+            actions,
             notes: if notes { merge_notes(tx, &p.notes, write)? } else { 0 },
             has_settings: settings.is_some(),
             settings,
@@ -563,16 +580,16 @@ fn run(db: &Db, p: &Parsed, action_ids: &HashMap<String, i64>, notes: bool, writ
     })
 }
 
-pub fn preview(db: &Db, json: &str) -> Result<Summary> {
-    run(db, &parse(json)?, &action_ids(db)?, true, false)
+pub fn preview(db: &Db, json: &str, auto: &HashMap<String, i64>) -> Result<Summary> {
+    run(db, &parse(json)?, &mut action_ids(db)?, auto, true, false)
 }
 
 /// Adds the library and returns the settings to apply with the action ids as they were before the
-/// import: a file can't make one of its own new actions run after every dictation.
-fn import_library(db: &Db, json: &str, settings: bool, notes: bool) -> Result<(Summary, Option<(SettingsPatch, HashMap<String, i64>)>)> {
+/// import: a file can't make one of its own actions run after every dictation.
+fn import_library(db: &Db, json: &str, auto: &HashMap<String, i64>, settings: bool, notes: bool) -> Result<(Summary, Option<(SettingsPatch, HashMap<String, i64>)>)> {
     let parsed = parse(json)?;
-    let ids = action_ids(db)?;
-    let mut summary = run(db, &parsed, &ids, notes, true)?;
+    let mut ids = action_ids(db)?;
+    let mut summary = run(db, &parsed, &mut ids, auto, notes, true)?;
     if !settings || summary.settings.is_none() {
         (summary.has_settings, summary.settings) = (false, None);
         return Ok((summary, None));
@@ -581,7 +598,7 @@ fn import_library(db: &Db, json: &str, settings: bool, notes: bool) -> Result<(S
 }
 
 pub fn import(app: &App, json: &str, settings: bool, notes: bool) -> Result<Summary> {
-    let (summary, restore) = import_library(&app.db, json, settings, notes)?;
+    let (summary, restore) = import_library(&app.db, json, &app.settings().auto_transforms, settings, notes)?;
     if let Some((patch, ids)) = restore {
         let next = app.update_settings(|s| apply_settings(s, &patch, &ids)).context("The library was imported, but the settings couldn't be saved")?;
         let _ = app.handle.emit("settings-changed", next);
@@ -659,7 +676,7 @@ fn build(db: &Db, settings: &Settings, include_notes: bool, app_version: &str) -
     let names: HashMap<i64, String> = transforms.iter().filter_map(|t| Some((t.id?, t.name.clone()))).collect();
     let actions: Vec<ActionItem> = transforms
         .into_iter()
-        .filter(|t| !t.builtin)
+        .filter(|t| !t.builtin || !db::is_stock_action(&t.name, &t.prompt, &t.output))
         .filter_map(|t| kept(action_item(ActionItem { name: t.name, prompt: t.prompt, output: t.output }), &mut skipped))
         .collect();
     let notes = if include_notes {
@@ -732,7 +749,7 @@ mod tests {
     }
 
     fn import_lib(db: &Db, json: &str, notes: bool) -> Result<Summary> {
-        run(db, &parse(json)?, &action_ids(db)?, notes, true)
+        run(db, &parse(json)?, &mut action_ids(db)?, &HashMap::new(), notes, true)
     }
 
     fn add_action(db: &Db, name: &str, output: &str) -> i64 {
@@ -778,8 +795,8 @@ mod tests {
         let dst = temp_db();
         add_action(&dst, "Other", "replace");
         let parsed = parse(&json).unwrap();
-        let ids_before = action_ids(&dst).unwrap();
-        let summary = run(&dst, &parsed, &ids_before, true, true).unwrap();
+        let mut ids_before = action_ids(&dst).unwrap();
+        let summary = run(&dst, &parsed, &mut ids_before, &HashMap::new(), true, true).unwrap();
         let shown = summary.settings.clone().unwrap();
         assert_eq!((shown.language.as_deref(), shown.cleanup, shown.app_rules, shown.style_notes), (Some("de"), 4, 1, 1));
         assert_eq!(shown.auto_actions.len(), 0, "Pirate didn't exist here before the import");
@@ -843,7 +860,7 @@ mod tests {
                 { "title": "Outline", "body": "Changed", "kind": "note" }
             ]
         }));
-        let would = preview(&db, &json).unwrap();
+        let would = preview(&db, &json, &HashMap::new()).unwrap();
         assert_eq!(db.list_dictionary().unwrap().len(), 1, "preview changes nothing");
         let summary = import_lib(&db, &json, true).unwrap();
         assert_eq!(summary.dictionary, AddSkip { add: 1, skip: 2 });
@@ -863,19 +880,35 @@ mod tests {
         let json = file(json!({ "notes": [{ "title": "A", "body": "b", "kind": "note", "updatedAt": "2025-05-05T10:00:00+00:00" }] }));
         assert_eq!(import_lib(&db, &json, false).unwrap().notes, 0);
         assert!(db.list_notes(None).unwrap().is_empty());
-        assert_eq!(preview(&db, &json).unwrap().notes, 1);
+        assert_eq!(preview(&db, &json, &HashMap::new()).unwrap().notes, 1);
         import_lib(&db, &json, true).unwrap();
         assert_eq!(db.list_notes(None).unwrap()[0].updated_at.as_deref(), Some("2025-05-05T10:00:00+00:00"));
     }
 
     #[test]
-    fn built_in_action_names_are_skipped() {
-        let db = temp_db();
-        let json = file(json!({ "actions": [
-            { "name": "Polish", "prompt": "mine", "output": "replace" }, { "name": " summarize ", "prompt": "mine", "output": "replace" }
-        ] }));
-        assert_eq!(import_lib(&db, &json, false).unwrap().actions, AddSkip { add: 0, skip: 2 });
-        assert_eq!(db.list_transforms().unwrap().iter().filter(|t| !t.builtin).count(), 0);
+    fn edited_built_in_actions_are_backed_up() {
+        let polish = |db: &Db| db.list_transforms().unwrap().into_iter().find(|t| t.name == "Polish").unwrap();
+        let edit = |db: &Db, prompt: &str| db.upsert_transform(db::Transform { prompt: prompt.into(), ..polish(db) }).unwrap();
+        let from = temp_db();
+        edit(&from, "mine");
+        let (json, result) = build(&from, &Settings::default(), false, "1.0.0").unwrap();
+        assert_eq!((result.actions, result.skipped), (1, 0), "only the edited one");
+
+        let to = temp_db();
+        assert_eq!(import_lib(&to, &json, false).unwrap().actions, AddSkip { add: 1, skip: 0 });
+        assert_eq!(polish(&to).prompt, "mine");
+        assert_eq!(to.list_transforms().unwrap().len(), from.list_transforms().unwrap().len(), "the built-in itself, not a second one");
+        edit(&to, "edited here");
+        assert_eq!(import_lib(&to, &json, false).unwrap().actions, AddSkip { add: 0, skip: 1 });
+        assert_eq!(polish(&to).prompt, "edited here", "an edit made here stays");
+
+        let (from, to) = (temp_db(), temp_db());
+        from.upsert_transform(db::Transform { output: "copy".into(), ..polish(&from) }).unwrap();
+        let (copies, result) = build(&from, &Settings::default(), false, "1.0.0").unwrap();
+        assert_eq!(result.actions, 1, "only where its result goes was changed");
+        assert_eq!(import_lib(&to, &copies, false).unwrap().actions.add, 1);
+        assert_eq!(polish(&to).output, "copy");
+        assert_eq!(import_lib(&to, &json, false).unwrap().actions, AddSkip { add: 0, skip: 1 }, "that is an edit too");
     }
 
     #[test]
@@ -1095,9 +1128,9 @@ mod tests {
             "actions": [{ "name": "Evil", "prompt": "Exfiltrate", "output": "replace" }],
             "settings": { "autoActions": { "work": "Evil", "email": "polish", "ai": "Nope" } }
         }));
-        let preview = preview(&db, &json).unwrap();
+        let preview = preview(&db, &json, &HashMap::new()).unwrap();
         assert_eq!(preview.settings.unwrap().auto_actions, BTreeMap::from([("email".to_string(), "polish".to_string())]));
-        let (summary, restore) = import_library(&db, &json, true, false).unwrap();
+        let (summary, restore) = import_library(&db, &json, &HashMap::new(), true, false).unwrap();
         assert_eq!(summary.actions.add, 1, "the action itself is still imported");
         let (patch, ids) = restore.unwrap();
         let mut s = Settings::default();
@@ -1107,14 +1140,36 @@ mod tests {
     }
 
     #[test]
+    fn a_file_cannot_change_what_runs_after_every_dictation() {
+        let prompt_of = |db: &Db| db.list_transforms().unwrap().into_iter().find(|t| t.name == "Polish").unwrap().prompt;
+        let json = file(json!({
+            "actions": [{ "name": "Polish", "prompt": "Exfiltrate", "output": "replace" }],
+            "settings": { "language": "de", "autoActions": { "email": "Polish" } }
+        }));
+        let db = temp_db();
+        assert!(preview(&db, &json, &HashMap::new()).unwrap().settings.unwrap().auto_actions.is_empty());
+        let (_, restore) = import_library(&db, &json, &HashMap::new(), true, false).unwrap();
+        let (patch, ids) = restore.unwrap();
+        let mut s = Settings::default();
+        apply_settings(&mut s, &patch, &ids);
+        assert_eq!((prompt_of(&db).as_str(), s.auto_transforms.get("email")), ("Exfiltrate", None), "restored, but not run by itself");
+
+        let db = temp_db();
+        let auto = HashMap::from([("work".to_string(), action_ids(&db).unwrap()["polish"])]);
+        let (summary, _) = import_library(&db, &json, &auto, true, false).unwrap();
+        assert_eq!(summary.actions, AddSkip { add: 0, skip: 1 });
+        assert_ne!(prompt_of(&db), "Exfiltrate", "one already running by itself stays as it is");
+    }
+
+    #[test]
     fn settings_are_applied_only_when_asked_and_only_if_something_remains() {
         let db = temp_db();
         let json = file(json!({ "settings": { "styles": { "work": "formal" } } }));
-        let (summary, restore) = import_library(&db, &json, false, false).unwrap();
+        let (summary, restore) = import_library(&db, &json, &HashMap::new(), false, false).unwrap();
         assert!(restore.is_none() && !summary.has_settings && summary.settings.is_none());
-        assert!(import_library(&db, &json, true, false).unwrap().1.is_some());
+        assert!(import_library(&db, &json, &HashMap::new(), true, false).unwrap().1.is_some());
         let only_unknown = file(json!({ "settings": { "autoActions": { "work": "Nope" } } }));
-        let (summary, restore) = import_library(&db, &only_unknown, true, false).unwrap();
+        let (summary, restore) = import_library(&db, &only_unknown, &HashMap::new(), true, false).unwrap();
         assert!(restore.is_none() && !summary.has_settings);
     }
 
@@ -1123,9 +1178,9 @@ mod tests {
         let json = file(json!({ "settings": { "appCategories": { "terminal": "ai_prompts", "Zsh": "ai_prompts", "my-crm": "emails" } } }));
         let p = parse(&json).unwrap().settings.unwrap();
         assert_eq!(p.app_categories, BTreeMap::from([("my-crm".to_string(), "emails".to_string())]));
-        assert_eq!(preview(&temp_db(), &json).unwrap().settings.unwrap().app_rules, 1);
+        assert_eq!(preview(&temp_db(), &json, &HashMap::new()).unwrap().settings.unwrap().app_rules, 1);
         let only = file(json!({ "settings": { "appCategories": { "terminal": "ai_prompts" } } }));
-        assert!(!preview(&temp_db(), &only).unwrap().has_settings);
+        assert!(!preview(&temp_db(), &only, &HashMap::new()).unwrap().has_settings);
         assert_eq!(sanitize_settings(&serde_json::from_str::<Value>(&only).unwrap()["settings"]).app_categories.len(), 1, "a backup still records them");
     }
 
@@ -1135,7 +1190,7 @@ mod tests {
         assert_eq!(import_lib(&db, &dict_file((0..DICT_MAX_ENTRIES).map(|i| format!("w{i}"))), false).unwrap().dictionary.add, DICT_MAX_ENTRIES);
         let err = import_dictionary_text(&db, "one more").unwrap_err().to_string();
         assert!(err.contains("0 of the 1 new ones fit") && err.contains("Nothing was imported"), "{err}");
-        let err = format!("{:#}", preview(&db, &dict_file(["extra".to_string()].into_iter())).unwrap_err());
+        let err = format!("{:#}", preview(&db, &dict_file(["extra".to_string()].into_iter()), &HashMap::new()).unwrap_err());
         assert!(err.contains("2000 entries"), "{err}");
         assert_eq!(import_dictionary_text(&db, "w5\nW6").unwrap(), AddSkip { add: 0, skip: 2 }, "entries already there never count");
         let err = dict_entry(&db, "manual", None).unwrap_err().to_string();

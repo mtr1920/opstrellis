@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, errMsg, useEvent, type DictationState, type Permissions, type Settings, type UpdateDownload, type UpdateInfo } from "./api";
 import { Icon, Logo, type IconName } from "./icons";
-import { applyTheme, comboText, IS_MAC, isDarkTheme, PageGroup, Tabs, type SetSetting } from "./ui";
+import { applyTheme, comboText, Empty, ErrorBoundary, IS_MAC, isDarkTheme, Page, PageGroup, Tabs, type SetSetting } from "./ui";
 import Home from "./pages/Home";
 import Insights from "./pages/Insights";
 import Dictionary from "./pages/Dictionary";
@@ -235,6 +236,13 @@ export default function App() {
       </aside>
       <main className="content">
         <div className="panel" key={page + (page in GROUPS ? tabs[page as Group] : "")}>
+          <ErrorBoundary fallback={(e) => (
+            <Page title="Something went wrong">
+              <Empty action={<button className="btn" onClick={() => location.reload()}>Reload</button>}>
+                <span>This page couldn't be shown. <span className="error">{errMsg(e)}</span></span>
+              </Empty>
+            </Page>
+          )}>
           {page === "home" && <Home {...props} onSetup={() => setOnboarding(true)} />}
           {page === "insights" && <Insights />}
           {page === "style" && <Style {...props} />}
@@ -249,15 +257,18 @@ export default function App() {
               {page === "library" && (tabs.library === "snippets" ? <Snippets /> : tabs.library === "actions" ? <Transforms {...props} /> : <Dictionary />)}
             </PageGroup.Provider>
           )}
+          </ErrorBoundary>
         </div>
       </main>
       {onboarding && <Onboarding {...props} saveNow={saveNow} onClose={() => setOnboarding(false)} />}
-      {toast && (
+      {/* Outside the app root, which is inert while a dialog is open. */}
+      {toast && createPortal(
         <div className="toast" role="alert">
           <span className="toast-dot" aria-hidden="true" />
           <span className="toast-text">{toast}</span>
           <button className="icon-btn" onClick={() => setToast(null)} aria-label="Dismiss"><Icon name="x" size={16} /></button>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

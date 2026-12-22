@@ -59,17 +59,17 @@ struct Kept {
     created_at: String,
 }
 
-/// The parts of a recording to transcribe one after another: at most 30 s each, cut at the last
+/// The parts of a recording to transcribe on their own: at most `max` samples each, cut at the last
 /// pause (as while recording with a local model), silent parts left out.
-fn segments(samples: &[i16]) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn segments(samples: &[i16], max: usize) -> Vec<std::ops::Range<usize>> {
     let (mut parts, mut start) = (Vec::new(), 0);
-    while samples.len() - start > SEGMENT {
-        let cut = audio::split_point(&samples[start..start + SEGMENT], RATE * 6 / 10, RATE * 29).filter(|c| *c > 0).unwrap_or(SEGMENT);
+    while samples.len() - start > max {
+        let cut = audio::split_point(&samples[start..start + max], RATE * 6 / 10, max - RATE).filter(|c| *c > 0).unwrap_or(max);
         parts.push(start..start + cut);
         start += cut;
     }
     parts.push(start..samples.len());
-    parts.retain(|r| !audio::is_silent(&samples[r.clone()]));
+    parts.retain(|r| crate::vad::heard(&samples[r.clone()]));
     parts
 }
 
@@ -554,7 +554,7 @@ impl App {
         let language = crate::pipeline::lang(&settings);
         // One part after another; any failure fails the whole retry and the recording stays kept.
         let (mut texts, mut used) = (Vec::new(), None);
-        for part in segments(&samples) {
+        for part in segments(&samples, SEGMENT) {
             let (text, p) = crate::pipeline::transcribe_with_fallback(&providers, None, &samples[part], language.as_deref(), &vocabulary).await?;
             used.get_or_insert(p);
             let text = crate::stt::clean_transcript(&text);
@@ -684,7 +684,7 @@ mod tests {
     fn long_recordings_are_sent_in_parts_cut_at_pauses() {
         // 3 minutes: 9 s of speech, then a 1 s pause, 18 times.
         let audio: Vec<i16> = (0..18).flat_map(|_| [tone(9.0), quiet(1.0)].concat()).collect();
-        let parts = segments(&audio);
+        let parts = segments(&audio, SEGMENT);
         assert_parts(&parts, audio.len());
         assert_eq!(parts.first().map(|p| p.start), Some(0));
         assert!(parts.len() >= 6, "{} parts", parts.len());
@@ -697,26 +697,26 @@ mod tests {
 
         // No pause at all: still at most 30 s each, back to back over the whole recording.
         let audio = tone(95.0);
-        let parts = segments(&audio);
+        let parts = segments(&audio, SEGMENT);
         assert_parts(&parts, audio.len());
         assert_eq!((parts.len(), parts[0].start, parts.last().unwrap().end), (4, 0, audio.len()));
         assert!(parts.windows(2).all(|w| w[0].end == w[1].start));
 
         // Up to 30 s: one call, as before.
         let audio = tone(30.0);
-        assert_eq!(segments(&audio), vec![0..audio.len()]);
-        assert_eq!(segments(&tone(4.0)), vec![0..4 * RATE]);
+        assert_eq!(segments(&audio, SEGMENT), vec![0..audio.len()]);
+        assert_eq!(segments(&tone(4.0), SEGMENT), vec![0..4 * RATE]);
 
         // A trailing silent part isn't sent; all silence sends nothing.
         let audio = [tone(29.0), quiet(41.0)].concat();
-        let parts = segments(&audio);
+        let parts = segments(&audio, SEGMENT);
         assert_eq!(parts.len(), 1, "{parts:?}");
         assert!(parts[0].start == 0 && (29 * RATE..30 * RATE).contains(&parts[0].end));
-        assert!(segments(&quiet(70.0)).is_empty());
+        assert!(segments(&quiet(70.0), SEGMENT).is_empty());
 
         // The 30-minute cap of a hands-free recording.
         let audio = tone(30.0 * 60.0);
-        let parts = segments(&audio);
+        let parts = segments(&audio, SEGMENT);
         assert_parts(&parts, audio.len());
         assert_eq!(parts.last().unwrap().end, audio.len());
     }

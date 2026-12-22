@@ -12,7 +12,7 @@ import { apiError, ApiError, jsonBodyLimit, readJson } from '../lib/http.js';
 import { serial } from '../lib/serial.js';
 import { LLM_ADAPTERS } from '../llm.js';
 import { getProviderKey } from '../providers.js';
-import { STT_ADAPTERS } from '../stt.js';
+import { localKnows, STT_ADAPTERS } from '../stt.js';
 import { reportOverage } from '../stripe.js';
 import { llmTokens, managedSeconds, recordGatewayEvent } from '../usage.js';
 
@@ -27,8 +27,9 @@ const MAX_IN_FLIGHT = 3;
 /** Clips are billed for at least this long, so floods of tiny clips are not free. */
 const MIN_BILLED_SECONDS = 1;
 
-/** Yields each model in the chain that has an adapter and credentials (local needs none). */
+/** Yields each model in the chain that has an adapter and credentials (local needs none), marking the last. */
 async function* attempts(chain: Model[], adapters: Record<string, unknown>) {
+  let next: { model: Model; key: string | null } | undefined;
   for (const model of chain) {
     if (!adapters[model.provider]) continue;
     let key: string | null = null;
@@ -42,9 +43,17 @@ async function* attempts(chain: Model[], adapters: Record<string, unknown>) {
       }
       if (!key) continue; // not configured: skip silently
     }
-    yield { model, key };
+    if (next) yield { ...next, last: false };
+    next = { model, key };
   }
+  if (next) yield { ...next, last: true };
 }
+
+/**
+ * Nobody is left to receive the answer, so no further model is tried. A call already running is finished
+ * and counted: the provider charges for it, and hanging up must not make it free.
+ */
+const clientGone = () => new ApiError(408, 'client_closed_request');
 
 const FORMATS = ['json', 'text', 'verbose_json'] as const;
 
@@ -87,6 +96,8 @@ gateway.post(
   '/audio/transcriptions',
   async (c) => {
     const user = c.get('user');
+    const client = c.req.raw.signal; // before the body limit, which may replace the request
+    const deadline = Date.now() + config.upstream.sttChainMs;
     let reading = false;
     // The in-flight slot is taken before the upload is read (the size limit runs inside it, as it buffers
     // chunked bodies), so a user cannot hold more than MAX_IN_FLIGHT uploads; quota check and metering
@@ -124,16 +135,23 @@ gateway.post(
           const { duration } = audio;
           const billed = Math.max(duration, MIN_BILLED_SECONDS);
 
-          const chain = await modelChain('stt', requested, user.preferredStt);
-          if (!chain.length) throw new ApiError(400, 'model_not_found', `Unknown or disabled model "${requested}"`);
+          const known = await modelChain('stt', requested, user.preferredStt);
+          if (!known.length) throw new ApiError(400, 'model_not_found', `Unknown or disabled model "${requested}"`);
+          const chain = known.filter((m) => m.provider !== 'local' || localKnows(language));
 
           const quota = quotaError(user, await managedSeconds(user.id, currentPeriod(user)), billed);
           if (quota) throw new ApiError(402, quota, quotaMessage(quota));
 
-          let lastError = 'no provider is configured for this model';
+          let lastError = 'no provider is configured for this model and language';
           let busy: ApiError | null = null;
-          for await (const { model, key } of attempts(chain, STT_ADAPTERS)) {
+          const { sttAttemptMs, sttLastMinMs } = config.upstream;
+          const extraMs = Math.round(duration * 20); // a long clip takes a healthy provider longer
+          for await (const { model, key, last } of attempts(chain, STT_ADAPTERS)) {
+            if (client.aborted) throw clientGone();
             const t0 = Date.now();
+            // Earlier candidates always leave the last one its minimum.
+            const budget = last ? Math.max(deadline - t0, sttLastMinMs + extraMs) : Math.min(sttAttemptMs + extraMs,deadline - t0 - sttLastMinMs);
+            if (budget <= 0) continue;
             try {
               const r = await STT_ADAPTERS[model.provider]!({
                 audio: audio.wav,
@@ -143,6 +161,7 @@ gateway.post(
                 language,
                 prompt,
                 key,
+                signal: AbortSignal.timeout(budget),
               });
               const event = await recordGatewayEvent(user, {
                 model,
@@ -196,6 +215,7 @@ const chatSchema = z.object({
 
 gateway.post('/chat/completions', jsonBodyLimit(1024 * 1024), async (c) => {
   const user = c.get('user');
+  const client = c.req.raw.signal;
   const { model: requested, stream, max_tokens, ...params } = await readJson(c, chatSchema);
   if (stream) throw new ApiError(400, 'invalid_request', 'stream: true is not supported; use stream: false');
   const chain = await modelChain('llm', requested, user.preferredLlm);
@@ -209,22 +229,28 @@ gateway.post('/chat/completions', jsonBodyLimit(1024 * 1024), async (c) => {
       if (remaining <= 0) throw new ApiError(402, 'quota_exceeded', 'LLM token allowance for this period is used up');
       // Input tokens count against the allowance too: estimate them (about 4 bytes a token) so one
       // large prompt can't run far past what is left.
-      const outputLeft = remaining - Math.ceil(JSON.stringify(params).length / 4);
+      const inputTokens = Math.ceil(JSON.stringify(params).length / 4);
+      const outputLeft = remaining - inputTokens;
       if (outputLeft <= 0) throw new ApiError(402, 'quota_exceeded', 'This request is larger than the LLM token allowance left for this period');
       const body = { ...params, n: 1, max_tokens: Math.min(max_tokens ?? MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS, outputLeft) };
 
+      const { llmAttemptMs, llmAttemptMaxMs, llmLastMs } = config.upstream;
+      const attemptMs = Math.min(llmAttemptMs + inputTokens * 2, llmAttemptMaxMs); // a summary takes longer than a sentence
       let lastError = 'no provider is configured for this model';
-      for await (const { model, key } of attempts(chain, LLM_ADAPTERS)) {
+      for await (const { model, key, last } of attempts(chain, LLM_ADAPTERS)) {
+        if (client.aborted) throw clientGone();
         const t0 = Date.now();
+        const signal = AbortSignal.timeout(last ? llmLastMs : attemptMs);
         try {
-          const r = await LLM_ADAPTERS[model.provider]!({ body, upstreamModel: model.upstreamModel, key });
+          const r = await LLM_ADAPTERS[model.provider]!({ body, upstreamModel: model.upstreamModel, key, signal });
           await recordGatewayEvent(user, { model, status: 'ok', latencyMs: Date.now() - t0, inputTokens: r.inputTokens, outputTokens: r.outputTokens });
           c.header('x-opstrellis-model', model.id);
           return c.json({ ...r.response, model: model.id });
         } catch (e) {
           lastError = `${model.id}: ${(e as Error).message}`;
           console.warn(`llm fallback: ${lastError}`);
-          await recordGatewayEvent(user, { model, status: 'error', latencyMs: Date.now() - t0 });
+          // Our limit cut the call off after the provider had the prompt, so the prompt counts.
+          await recordGatewayEvent(user, { model, status: 'error', latencyMs: Date.now() - t0, inputTokens: signal.aborted ? inputTokens : 0 });
         }
       }
       console.warn(`llm failed: ${lastError}`);

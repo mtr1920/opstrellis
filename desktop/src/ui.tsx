@@ -1,8 +1,8 @@
 // Small shared UI pieces and helpers.
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEvent, type ModelDownload, type Settings, type Theme } from "./api";
+import { api, useEvent, type ModelDownload, type Settings, type Theme } from "./api";
 import { Icon } from "./icons";
 
 export type SetSetting = <K extends keyof Settings>(key: K, value: Settings[K]) => void;
@@ -19,13 +19,21 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
 
 /** A labelled settings row: text on the left, control on the right. */
 export function Row({ title, desc, children }: { title: ReactNode; desc?: ReactNode; children: ReactNode }) {
+  const titleId = useId();
+  const control = useRef<HTMLDivElement>(null);
+  // Names any control that has no name of its own after the row's title.
+  useLayoutEffect(() => {
+    control.current?.querySelectorAll<HTMLInputElement>("input:not([hidden]), select, textarea, [role=switch]").forEach((el) => {
+      if (!el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby") && !el.labels?.length) el.setAttribute("aria-labelledby", titleId);
+    });
+  });
   return (
     <div className="row">
       <div className="row-text">
-        <div className="row-title">{title}</div>
+        <div className="row-title" id={titleId}>{title}</div>
         {desc && <div className="row-desc">{desc}</div>}
       </div>
-      <div className="row-control">{children}</div>
+      <div className="row-control" ref={control}>{children}</div>
     </div>
   );
 }
@@ -118,20 +126,51 @@ export function Keys({ combo }: { combo: string }) {
   );
 }
 
+const dialogs: HTMLElement[] = [];
+/** Everything behind the top dialog takes no focus or clicks. */
+function syncInert() {
+  const root = document.getElementById("root");
+  if (root) root.inert = dialogs.length > 0;
+  dialogs.forEach((el, i) => { el.inert = i < dialogs.length - 1; });
+}
+const FOCUSABLE = "button:not(:disabled), input:not(:disabled, [type=hidden], [hidden]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex='-1'])";
+
+/** Modal behaviour for a backdrop portaled into <body>: initial and returned focus, inert background, Escape. */
+export function useDialog(onClose: () => void) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  const [opener] = useState(() => document.activeElement as HTMLElement | null); // before any autoFocus child
+  useEffect(() => {
+    const el = ref.current!;
+    dialogs.push(el);
+    syncInert();
+    if (!el.contains(document.activeElement)) {
+      const first = [".modal-body", ".modal-foot", ".modal"].map((s) => el.querySelector(s)?.querySelector<HTMLElement>(FOCUSABLE)).find(Boolean);
+      (first ?? el.querySelector<HTMLElement>("[role=dialog]"))?.focus();
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && dialogs.at(-1) === el) { e.preventDefault(); close.current(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      dialogs.splice(dialogs.indexOf(el), 1);
+      syncInert();
+      opener?.focus();
+    };
+  }, []);
+  return ref;
+}
+
 // Rendered into <body> so the fixed scrim covers the whole window, whatever the ancestors' stacking contexts.
 export function Modal({ title, onClose, children, footer, className }: {
   title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; className?: string;
 }) {
-  const close = useRef(onClose);
-  close.current = onClose;
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) close.current(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  const dialog = useDialog(onClose);
   return createPortal(
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={"modal" + (className ? " " + className : "")} role="dialog" aria-label={typeof title === "string" ? title : undefined}>
+    <div className="modal-backdrop" ref={dialog} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className={"modal" + (className ? " " + className : "")} role="dialog" aria-modal="true" aria-label={typeof title === "string" ? title : undefined} tabIndex={-1}>
         <div className="modal-head">
           {typeof title === "string" ? <h3>{title}</h3> : title}
           <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" /></button>
@@ -190,6 +229,16 @@ export function Section({ title, aside, desc, children, id }: { title: string; a
   );
 }
 
+/** Keeps a render or effect error from blanking the window; `fallback` replaces the failed tree. */
+export class ErrorBoundary extends Component<{ children: ReactNode; fallback: (error: unknown, reset: () => void) => ReactNode }, { failed: { error: unknown } | null }> {
+  state: { failed: { error: unknown } | null } = { failed: null };
+  static getDerivedStateFromError(error: unknown) { return { failed: { error } }; }
+  render() {
+    const { failed } = this.state;
+    return failed ? this.props.fallback(failed.error, () => this.setState({ failed: null })) : this.props.children;
+  }
+}
+
 /** A one-line empty state: short sentence plus at most one button. */
 export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return (
@@ -213,6 +262,18 @@ export function useModelDownloads(onDone?: (id: string, cancelled: boolean) => v
     if (p.done && !p.error) onDone?.(p.id, !!p.cancelled);
   });
   return progress;
+}
+
+/** Whether an API key had to be saved in a plain file; `reload` after saving or removing one. */
+export function useSecretsInFile() {
+  const [inFile, setInFile] = useState(false);
+  const reload = () => api.secretsInFile().then(setInFile, () => setInFile(false));
+  useEffect(() => void reload(), []);
+  return [inFile, reload] as const;
+}
+
+export function PlainKeyWarning({ show }: { show: boolean }) {
+  return show ? <div className="error">Stored unencrypted in a file only your user account can read, because the system keychain isn't available.</div> : null;
 }
 
 export function Progress({ value }: { value: number }) {

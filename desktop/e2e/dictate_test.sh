@@ -9,7 +9,8 @@ EXPECT=${2:-voice into text}
 MODE=${MODE:-hold}            # hold | tap | cancel | command (hold the command shortcut)
 source "$HERE/env.sh"
 
-export XDG_DATA_HOME=$(mktemp -d) XDG_CONFIG_HOME=$(mktemp -d)
+XDG_DATA_HOME=$(mktemp -d); XDG_CONFIG_HOME=$(mktemp -d)
+export XDG_DATA_HOME XDG_CONFIG_HOME
 DATA="$XDG_DATA_HOME/app.opstrellis.desktop"; mkdir -p "$DATA"
 if [ -n "${SETTINGS_JSON:-}" ]; then
   printf '%s' "$SETTINGS_JSON" > "$DATA/settings.json"
@@ -45,7 +46,6 @@ xdotool search --name "$TARGET_NAME" | head -1 | xargs -I{} xdotool windowactiva
 sleep 0.5
 [ -n "${BEFORE_HOOK:-}" ] && eval "$BEFORE_HOOK"
 DUR=$(python3 -c "import wave,sys; w=wave.open(sys.argv[1]); print(w.getnframes()/w.getframerate())" "$WAV")
-T0=$(date +%s.%N)
 # Drive speech at the same readiness cue a user sees/hears. A fixed 300 ms delay clips the test
 # audio while the virtual microphone opens under load, especially for the 1.6 s snippet fixture.
 wait_mic() {
@@ -68,7 +68,9 @@ elif [ "$MODE" = command ]; then
 elif [ "$MODE" = tap ]; then
   xdotool key ctrl+shift+space             # tap -> hands-free
   wait_mic; paplay --device=vmic "$WAV"; sleep 0.4
-  xdotool key ctrl+shift+space             # tap again -> stop
+  # Held a little past the stop, as people do: the paste must wait for the keys to be up.
+  xdotool keydown ctrl+shift+space; sleep 0.3
+  xdotool keyup space keyup shift keyup ctrl
 else
   xdotool keydown ctrl+shift+space
   wait_mic; paplay --device=vmic "$WAV"; sleep 0.4
@@ -77,7 +79,7 @@ fi
 REL=$(date +%s.%N)
 # Runs right after the key is released, while the dictation is processing.
 [ -n "${RELEASE_HOOK:-}" ] && eval "$RELEASE_HOOK"
-for i in $(seq 1 100); do
+for _ in $(seq 1 100); do
   # WAIT_FOR: a pattern to wait for, when the target already holds text (command mode).
   if [ -n "${WAIT_FOR:-}" ]; then grep -q "$WAIT_FOR" "$OUT" && break; elif [ -s "$OUT" ]; then break; fi
   sleep 0.05

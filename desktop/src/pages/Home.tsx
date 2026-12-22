@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { api, errMsg, useEvent, type HistoryItem, type Learned, type Stats } from "../api";
+import { api, errMsg, useEvent, type HistoryItem, type Learned, type LocalModel, type Stats } from "../api";
 import { Icon } from "../icons";
-import { Empty, Keys, Page, isSingleKey, Search, Section, dayLabel, fmtNum, fmtTime, type SettingsProps } from "../ui";
+import { Empty, Keys, Page, isSingleKey, Search, Section, dayLabel, fmtNum, fmtTime, useModelDownloads, type SettingsProps } from "../ui";
 
 export default function Home({ settings, onSetup }: SettingsProps & { onSetup: () => void }) {
   const [stats, setStats] = useState<Stats | null>(null);
@@ -29,13 +29,19 @@ export default function Home({ settings, onSetup }: SettingsProps & { onSetup: (
   useEffect(refresh, [query, shown]);
   useEffect(() => setShown(PAGE_SIZE), [query]);
   useEffect(() => () => { request.current++; }, []);
-  useEffect(() => void api.hasSecrets().then(setSecrets, () => setSecrets([])), []);
+  const [models, setModels] = useState<LocalModel[] | null>(null);
+  const loadSecrets = () => api.hasSecrets().then(setSecrets, () => setSecrets([]));
+  const loadModels = () => api.listLocalModels().then(setModels, () => setModels([]));
+  useEffect(() => { void loadSecrets(); void loadModels(); }, []);
+  useModelDownloads(loadModels);
+  useEvent("cloud-status", loadSecrets);
   useEvent("history-updated", refresh);
 
   // A provider counts as configured when it's enabled and has what it needs to run.
-  const configured = settings.sttChain.some((e) =>
-    e.enabled && (e.provider === "local" || e.provider === "cloud" || secrets?.includes(`stt:${e.id}`)));
-  const showSetup = !settings.onboarded || (secrets !== null && !configured);
+  const configured = settings.sttChain.some((e) => e.enabled && (
+    e.provider === "local" ? models?.some((m) => m.id === e.model && m.installed)
+      : secrets?.includes(e.provider === "cloud" ? "cloud" : `stt:${e.id}`)));
+  const showSetup = !settings.onboarded || (secrets !== null && models !== null && !configured);
 
   async function copy(item: HistoryItem) {
     await navigator.clipboard.writeText(item.text);

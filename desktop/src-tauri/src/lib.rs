@@ -333,13 +333,15 @@ mod save_tests {
 }
 
 #[tauri::command]
-fn set_secret(app: State, id: String, value: String) -> Res<()> {
-    app.secrets.set(&secret_id(&app, id)?, &value).map_err(err)
+async fn set_secret(app: State<'_>, id: String, value: String) -> Res<()> {
+    let (app, id) = (app.inner().clone(), secret_id(&app, id)?);
+    tauri::async_runtime::spawn_blocking(move || app.secrets.set(&id, &value)).await.map_err(err)?.map_err(err)
 }
 
 #[tauri::command]
-fn delete_secret(app: State, id: String) -> Res<()> {
-    app.secrets.delete(&secret_id(&app, id)?).map_err(err)
+async fn delete_secret(app: State<'_>, id: String) -> Res<()> {
+    let (app, id) = (app.inner().clone(), secret_id(&app, id)?);
+    tauri::async_runtime::spawn_blocking(move || app.secrets.delete(&id)).await.map_err(err)?.map_err(err)
 }
 
 /// The UI's "llm" secret is the AI key of the service selected now (`llm::key_id`).
@@ -350,8 +352,19 @@ fn secret_id(app: &App, id: String) -> Res<String> {
     llm::key_id(&app.settings()).ok_or_else(|| "The selected AI service doesn't use an API key.".to_string())
 }
 
+/// Off the main thread, as setting and deleting: the keychain can wait for the user to unlock it.
 #[tauri::command]
-fn has_secrets(app: State) -> Vec<String> {
+async fn has_secrets(app: State<'_>) -> Res<Vec<String>> {
+    let app = app.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || saved_secrets(&app)).await.map_err(err)
+}
+
+#[tauri::command]
+fn secrets_in_file(app: State) -> bool {
+    app.secrets.in_file()
+}
+
+fn saved_secrets(app: &App) -> Vec<String> {
     let s = app.settings();
     let mut ids: Vec<String> = s.stt_chain.iter().map(|e| format!("stt:{}", e.id)).chain(["cloud".to_string()]).filter(|id| app.secrets.has(id)).collect();
     if llm::key_id(&s).is_some_and(|id| app.secrets.has(&id)) {
@@ -501,6 +514,9 @@ fn upsert_note(app: State, note: db::Note) -> Res<db::Note> {
 }
 #[tauri::command]
 fn delete_note(app: State, id: i64) -> Res<()> {
+    if notetaker::is_open(id) {
+        return Err("This meeting is still being recorded. Stop it first.".into());
+    }
     app.db.delete_note(id).map_err(err)
 }
 
@@ -803,7 +819,7 @@ fn export_backup(app: State, include_notes: bool) -> Res<backup::ExportResult> {
 /// Validates a backup file and reports what importing it would do; changes nothing.
 #[tauri::command]
 fn preview_backup(app: State, json: String) -> Res<backup::Summary> {
-    backup::preview(&app.db, &json).map_err(|e| format!("{e:#}"))
+    backup::preview(&app.db, &json, &app.settings().auto_transforms).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -932,13 +948,21 @@ async fn download_update(app: State<'_>) -> Res<()> {
 /// administrator password there while the install waits.
 #[tauri::command]
 async fn install_update(app: State<'_>) -> Res<()> {
-    let meeting = notetaker::status(&app);
-    if app.is_recording() || app.busy.load(std::sync::atomic::Ordering::SeqCst) || meeting.active || meeting.finishing {
+    let app = app.inner().clone();
+    let in_use = |app: &Arc<App>| {
+        let meeting = notetaker::status(app);
+        app.is_recording() || app.busy.load(std::sync::atomic::Ordering::SeqCst) || meeting.active || meeting.finishing
+    };
+    if in_use(&app) {
         return Err("Finish the recording first, then restart.".into());
     }
     let handle = app.handle.clone();
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
         update::install(&handle)?;
+        // The install can wait on a password prompt; a recording started meanwhile isn't cut off.
+        if in_use(&app) {
+            anyhow::bail!("The update is installed. Finish the recording, then quit OpsTrellis and open it again to use it.");
+        }
         let marked = handle.path().app_data_dir().map_err(anyhow::Error::from).and_then(|dir| Ok(update::mark_restart(&dir)?));
         if let Err(e) = marked {
             log::warn!("couldn't mark the restart: {e:#}");
@@ -1245,6 +1269,7 @@ pub fn run() {
             apply_theme(&app.handle, &app.settings().theme);
             apply_retention(&app);
             app.recover_interrupted();
+            notetaker::recover_interrupted(&app.db);
             app.spawn_recordings_loop();
             warm_up(&app);
             let (models, db_path) = (app.models_dir.clone(), data_dir.join("opstrellis.db"));
@@ -1331,7 +1356,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_settings, save_settings, reset_settings, set_secret, delete_secret, has_secrets, list_input_devices,
+            get_settings, save_settings, reset_settings, set_secret, delete_secret, has_secrets, secrets_in_file, list_input_devices,
             list_history, update_history, repolish_history, undo_learned, delete_history, clear_history, get_stats, list_apps,
             retranscribe_history,
             list_dictionary, upsert_dictionary, delete_dictionary, list_snippets, upsert_snippet, delete_snippet,

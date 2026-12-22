@@ -55,12 +55,21 @@ impl Secrets {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
-        if let Some(e) = self.keychain.then(|| keyring::Entry::new(SERVICE, id).ok()).flatten() {
-            let _ = e.delete_credential();
-        }
+        // First, so a locked keychain can't keep the unencrypted copy around.
         self.update_file(|m| {
             m.remove(id);
-        })
+        })?;
+        if let Some(e) = self.keychain.then(|| keyring::Entry::new(SERVICE, id).ok()).flatten() {
+            let deleted = e.delete_credential();
+            // macOS reports no error when it refuses, so read it back.
+            anyhow::ensure!(is_gone(&e.get_password()), "The key may still be in the system keychain{}",deleted.err().map(|e| format!(": {e}")).unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// Whether any key had to be saved in the file because the keychain was unavailable.
+    pub fn in_file(&self) -> bool {
+        !self.read_file().is_empty()
     }
 
     pub fn has(&self, id: &str) -> bool {
@@ -83,6 +92,16 @@ impl Secrets {
             return Ok(());
         }
         write_private(&self.fallback_path, &serde_json::to_vec(&map)?)
+    }
+}
+
+/// Whether reading a key showed that the keychain doesn't have it, not that it is locked or refused.
+/// Without a Secret Service (Linux) keys were only ever in the file.
+fn is_gone(read: &keyring::Result<String>) -> bool {
+    match read {
+        Err(keyring::Error::NoEntry) => true,
+        Err(keyring::Error::PlatformFailure(_)) => cfg!(target_os = "linux"),
+        _ => false,
     }
 }
 
@@ -134,6 +153,14 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_keychain_is_not_a_deleted_key() {
+        use keyring::Error;
+        assert!(is_gone(&Err(Error::NoEntry)));
+        assert!(!is_gone(&Ok("value".into())) && !is_gone(&Err(Error::NoStorageAccess("locked".into()))) && !is_gone(&Err(Error::Ambiguous(Vec::new()))));
+        assert_eq!(is_gone(&Err(Error::PlatformFailure("no service".into()))), cfg!(target_os = "linux"));
+    }
+
+    #[test]
     fn files_and_folders_are_private() {
         let dir = std::env::temp_dir().join(format!("opstrellis-secrets-{}", uuid::Uuid::new_v4())).join("data");
         std::fs::create_dir_all(&dir).unwrap();
@@ -156,6 +183,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!((mode(&file), secrets.read_file().get("test").map(String::as_str)), (0o600, Some("value")));
+        assert!(secrets.in_file());
+        secrets.delete("test").unwrap();
+        assert!(!secrets.in_file());
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }

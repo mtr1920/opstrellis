@@ -1,5 +1,5 @@
 // Account, catalog, usage ingestion, stats and billing endpoints for the desktop app and dashboard.
-import { and, eq } from 'drizzle-orm';
+import { and, count, eq, gte, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { rateLimit, requireAuth, type AppEnv } from '../auth.js';
@@ -61,6 +61,8 @@ api.get('/catalog', async (c) => {
 // ---------- usage ingestion (BYOK / local / cloud metadata from the desktop app) ----------
 
 const INT4_MAX = 2_147_483_647;
+/** Client-reported events one account may add in any rolling 24 hours. */
+const MAX_USAGE_EVENTS_PER_DAY = 20_000;
 
 const usageEvent = z.strictObject({
   id: z.uuid(),
@@ -99,14 +101,29 @@ api.post('/usage', requireAuth(), rateLimit('usage', 30, 60_000, (c) => c.get('u
     providerCostUsd: e.provider_cost_usd ?? 0,
     // Clamp clock skew: no events from the future.
     createdAt: new Date(Math.min(Date.parse(e.created_at), now)),
+    receivedAt: new Date(now),
   }));
   const inserted = rows.length
-    ? await db.insert(usageEvents).values(rows).onConflictDoNothing({ target: usageEvents.id }).returning({ id: usageEvents.id })
+    ? await db.transaction(async (tx) => {
+        // One upload at a time per user, so parallel ones cannot both fit under the cap.
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${userId}, 1))`);
+        const added = await tx.insert(usageEvents).values(rows).onConflictDoNothing({ target: usageEvents.id }).returning({ id: usageEvents.id });
+        // A batch of nothing but duplicates stays accepted, so retries are idempotent even at the cap.
+        if (!added.length) return added;
+        const [recent] = await tx
+          .select({ n: count() })
+          .from(usageEvents)
+          .where(and(eq(usageEvents.userId, userId), gte(usageEvents.receivedAt, new Date(now - 86_400_000))));
+        if (recent!.n > MAX_USAGE_EVENTS_PER_DAY) {
+          throw new ApiError(429, 'usage_limit', `At most ${MAX_USAGE_EVENTS_PER_DAY} usage events are accepted in 24 hours; try again later`);
+        }
+        return added;
+      })
     : [];
   return c.json({ accepted: inserted.length, duplicates: rows.length - inserted.length });
 });
 
-api.get('/stats', requireAuth(), async (c) => {
+api.get('/stats', requireAuth(), rateLimit('stats', 60, 60_000, (c) => c.get('user').id), async (c) => {
   return c.json(await userStats(c.get('user').id, validTimeZone(c.req.query('tz'))));
 });
 

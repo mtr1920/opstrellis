@@ -7,7 +7,7 @@ import { AuthPage } from './pages/auth';
 import { Team } from './pages/team';
 import { Billing, Device, Overview, Settings, Tokens } from './pages/user';
 import { Link, navigate, useLocation } from './router';
-import { Icon, Logo, Page, type IconName } from './ui';
+import { ErrorText, Icon, Logo, Page, type IconName } from './ui';
 import './styles.css';
 
 type NavItem = readonly [href: string, label: string, icon: IconName];
@@ -41,16 +41,31 @@ function App() {
   const { path, search } = useLocation();
   const [me, setMe] = useState<Me | null | undefined>(undefined);
   const navRef = useActiveInView(`${path}|${me?.user.role}`);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const refresh = () =>
     api<Me>('/api/me').then(setMe, (e) => {
       if (e instanceof HttpError && (e.status === 401 || e.status === 403)) setMe(null);
       else throw e;
     });
-  useEffect(() => {
-    refresh();
-  }, []);
+  const load = () => {
+    setLoadError(null);
+    refresh().catch((e: Error) => setLoadError(e.message || 'Could not reach the server'));
+  };
+  useEffect(load, []);
 
-  if (me === undefined) return null;
+  if (me === undefined) {
+    if (loadError === null) return null;
+    return (
+      <main className="auth">
+        <div className="card auth-card">
+          <ErrorText error={`Could not load your account: ${loadError}`} />
+          <button className="primary block" onClick={load}>
+            Retry
+          </button>
+        </div>
+      </main>
+    );
+  }
   if (!me) {
     const next = path === '/login' || path === '/signup' ? new URLSearchParams(search).get('next') || '/' : path + search;
     return <AuthPage mode={path === '/signup' ? 'signup' : 'login'} next={next} onAuthed={refresh} />;

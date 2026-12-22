@@ -1,5 +1,5 @@
 // Stripe: Checkout, Customer Portal, webhook state sync, and metered overage reporting.
-import { and, eq, gt, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gt, gte, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import Stripe from 'stripe';
 import { config, stripeEnabled } from './config.js';
 import { db } from './db/index.js';
@@ -141,13 +141,20 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<void> {
       return;
     }
     case 'invoice.payment_failed': {
-      const user = await findUser(idOf(event.data.object.customer));
+      const invoice = event.data.object;
+      // Since API 2025-03-31 the subscription lives under `parent`.
+      const legacy = invoice as unknown as { subscription?: string | { id: string } };
+      const subscriptionId = idOf(invoice.parent?.subscription_details?.subscription ?? legacy.subscription);
+      const user = await findUser(idOf(invoice.customer));
       // Not stamped: the subscription event Stripe sends in the same second (e.g. unpaid) must still apply.
-      if (user?.plan === 'pro') await applyEvent(event, user.id, null, { planStatus: 'past_due' }, { stamp: false });
+      if (user?.plan === 'pro' && subscriptionId && subscriptionId === user.stripeSubscriptionId) await applyEvent(event, user.id, null, { planStatus: 'past_due' }, { stamp: false });
       return;
     }
   }
 }
+
+/** Stripe's meter API rejects events older than 35 days; a day's margin covers clock skew. */
+const MAX_METER_EVENT_AGE_MS = 34 * 86_400_000;
 
 /**
  * Sends unreported overage minutes to the Stripe Billing Meter. The usage event id is the meter
@@ -155,11 +162,20 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<void> {
  */
 export async function reportOverage(): Promise<number> {
   if (!stripeEnabled() && !injected) return 0;
+  const unreported = and(gt(usageEvents.overageMinutes, 0), isNull(usageEvents.meterReportedAt), isNotNull(users.stripeCustomerId));
+  const cutoff = new Date(Date.now() - MAX_METER_EVENT_AGE_MS);
+  const [expired] = await db
+    .select({ n: count() })
+    .from(usageEvents)
+    .innerJoin(users, eq(users.id, usageEvents.userId))
+    .where(and(unreported, lt(usageEvents.createdAt, cutoff)));
+  if (expired!.n) console.warn(`stripe: skipping ${expired!.n} overage event(s) too old for the meter API`);
   const pending = await db
     .select({ id: usageEvents.id, minutes: usageEvents.overageMinutes, at: usageEvents.createdAt, customer: users.stripeCustomerId })
     .from(usageEvents)
     .innerJoin(users, eq(users.id, usageEvents.userId))
-    .where(and(gt(usageEvents.overageMinutes, 0), isNull(usageEvents.meterReportedAt), isNotNull(users.stripeCustomerId)))
+    .where(and(unreported, gte(usageEvents.createdAt, cutoff)))
+    .orderBy(desc(usageEvents.createdAt))
     .limit(500);
   let sent = 0;
   for (const e of pending) {

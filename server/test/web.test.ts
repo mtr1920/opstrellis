@@ -1,8 +1,8 @@
 // Smoke test: the built dashboard is served by the same Hono process over real HTTP.
 import { serve, type ServerType } from '@hono/node-server';
 import { existsSync, readdirSync } from 'node:fs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { app } from './helpers.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { app, db } from './helpers.js';
 
 let server: ServerType;
 let base = '';
@@ -43,5 +43,27 @@ describe('dashboard', () => {
     expect(res.status).toBe(404);
     expect(await res.json()).toEqual({ error: 'not_found' });
     expect(await (await fetch(`${base}/healthz`)).json()).toEqual({ ok: true });
+  });
+});
+
+describe('GET /healthz', () => {
+  const health = async () => {
+    const res = await fetch(`${base}/healthz`);
+    return [res.status, await res.json()];
+  };
+
+  it('is 503 when the database fails or does not answer, else 200', async () => {
+    expect(await health()).toEqual([200, { ok: true }]);
+    const spy = vi.spyOn(db, 'execute');
+    try {
+      spy.mockImplementationOnce(() => Promise.reject(new Error('down')) as never);
+      expect(await health()).toEqual([503, { ok: false }]);
+      spy.mockImplementationOnce(() => new Promise(() => {}) as never);
+      const t0 = Date.now();
+      expect(await health()).toEqual([503, { ok: false }]);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(1900);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

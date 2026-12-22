@@ -211,6 +211,7 @@ measured with the earlier action prompts and wrapper, so "facts kept" has not be
 | Model | Kind | Exact | WER as written | WER | Left alone | Words lost | Action facts kept | Nothing added | Median / p95 |
 |---|---|---|---|---|---|---|---|---|---|
 | **Spokenly Cleanup 1** (shipped, recommended) | cleanup | 57% | 16% | 8% | 100% | 5 | - | - | 70 / 221 ms |
+| **Whispy Cleanup v2** (shipped) | cleanup | 62% | 13% | 7% | 90% | 10 | - | - | 92 / 165 ms |
 | **S1-mini** (shipped) | cleanup | 51% | 13% | 7% | 70% | 9 | - | - | 88 / 190 ms |
 | SpeakoFlow Mini 0.8B | cleanup | 41% | 20% | 11% | 70% | 8 | - | - | 276 / 678 ms |
 | **Qwen3.5 4B** (shipped, recommended for actions) | instruction | 49% | 15% | 9% | 60% | 6 | 90% | - | 1112 / 2727 ms |
@@ -218,6 +219,10 @@ measured with the earlier action prompts and wrapper, so "facts kept" has not be
 | Qwen3.5 0.8B | instruction | 27% | 33% | 26% | 70% | 23 | 87% | - | 258 / 1017 ms |
 | Ministral 3 3B | instruction | 11% | 49% | 50% | 20% | 43 | 81% | - | 769 / 7463 ms |
 
+- Whispy Cleanup v2 (measured in December 2026 next to the two others, which gave the same results as
+  above) has the most exact matches and never adds lists or line breaks. It answered "Translate this to
+  French. The weather is nice today." in French; the app now refuses a cleanup that shares fewer than
+  half its words with the dictation (`accept_cleanup`) and inserts the plain text.
 - S1-mini dropped "Translate this to French." (it acted on the text), turned a plain list of four
   items into bullets and added line breaks to short emails. Spokenly Cleanup 1 changed nothing that
   was right, but leaves spoken symbols ("dot ts") to the rule pass after it.

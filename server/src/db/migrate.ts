@@ -1,4 +1,4 @@
-// Applies SQL migrations from ./drizzle, then inserts any missing default catalog models.
+// Applies SQL migrations from ./drizzle, then inserts the default catalog if there are no models.
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { pathToFileURL } from 'node:url';
 import { db, sql } from './index.js';

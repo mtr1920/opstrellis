@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import Stripe from 'stripe';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import { users } from '../src/db/schema.js';
 import { db, req, resetDb, signup } from './helpers.js';
@@ -50,7 +50,7 @@ describe('Stripe webhook', () => {
     expect(me.usage.included_minutes).toBe(600);
 
     // 3. payment fails -> past_due (still Pro, but overage is no longer allowed)
-    await sendEvent('invoice.payment_failed', { id: 'in_1', object: 'invoice', customer: 'cus_123' });
+    await sendEvent('invoice.payment_failed', { id: 'in_1', object: 'invoice', customer: 'cus_123', parent: { subscription_details: { subscription: 'sub_123' } } });
     expect(await userRow(user.id)).toMatchObject({ plan: 'pro', planStatus: 'past_due' });
 
     // 4. recovered
@@ -164,10 +164,23 @@ describe('which subscriptions are Pro', () => {
     const { user } = await signup();
     const s = sub(user.id);
     await sendEvent('customer.subscription.created', s, SECRET, t0);
-    await sendEvent('invoice.payment_failed', { id: 'in_w1', object: 'invoice', customer: s.customer }, SECRET, t0 + 1);
+    await sendEvent('invoice.payment_failed', { id: 'in_w1', object: 'invoice', customer: s.customer, subscription: s.id }, SECRET, t0 + 1);
     expect(await userRow(user.id)).toMatchObject({ plan: 'pro', planStatus: 'past_due' });
     await sendEvent('customer.subscription.updated', { ...s, status: 'unpaid' }, SECRET, t0 + 1);
     expect(await userRow(user.id)).toMatchObject({ plan: 'free', planStatus: 'unpaid' });
+  });
+
+  it('a failed invoice marks past_due only when it belongs to the tracked subscription', async () => {
+    const { user } = await signup();
+    const s = sub(user.id);
+    await sendEvent('customer.subscription.created', s, SECRET, t0);
+    const fail = (o: Record<string, unknown>) => sendEvent('invoice.payment_failed', { id: 'in_o', object: 'invoice', customer: s.customer, ...o }, SECRET, t0 + 1);
+    await fail({});
+    await fail({ parent: { subscription_details: { subscription: 'sub_other' } } });
+    await fail({ subscription: 'sub_other' });
+    expect((await userRow(user.id)).planStatus).toBe('active');
+    await fail({ parent: { subscription_details: { subscription: { id: s.id } } } });
+    expect((await userRow(user.id)).planStatus).toBe('past_due');
   });
 
   it('a second Pro subscription replaces the tracked one only once it is active', async () => {
@@ -257,6 +270,25 @@ describe('metered overage reporting', () => {
       expect(received[0]!.get('payload[value]')).toBe('2');
       // already reported -> nothing more to send
       expect(await reportOverage()).toBe(0);
+
+      // newest first; events the meter API would reject are left out and counted in one warning
+      const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000);
+      const [newer, older] = [randomUUID(), randomUUID()];
+      await db.insert(usageEvents).values([
+        { ...base, id: randomUUID(), overageMinutes: 1, createdAt: daysAgo(40) },
+        { ...base, id: older, overageMinutes: 1, createdAt: daysAgo(33) },
+        { ...base, id: randomUUID(), overageMinutes: 1, createdAt: daysAgo(35) },
+        { ...base, id: newer, overageMinutes: 1, createdAt: daysAgo(1) },
+      ]);
+      received.length = 0;
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(await reportOverage()).toBe(2);
+        expect(warn.mock.calls.map((c) => String(c[0]))).toEqual(['stripe: skipping 2 overage event(s) too old for the meter API']);
+      } finally {
+        warn.mockRestore();
+      }
+      expect(received.map((r) => r.get('identifier'))).toEqual([newer, older]);
     } finally {
       setStripeClient(null);
       server.close();

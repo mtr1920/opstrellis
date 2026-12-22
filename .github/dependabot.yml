@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories: [/desktop, /server]
+    schedule: { interval: weekly }
+    groups:
+      minor: { update-types: [minor, patch] }
+  - package-ecosystem: cargo
+    directory: /desktop/src-tauri
+    schedule: { interval: weekly }
+    groups:
+      minor: { update-types: [minor, patch] }
+    # Their libraries' versions and digests are pinned with them (Cargo.toml, ci.yml).
+    ignore:
+      - dependency-name: sherpa-onnx
+      - dependency-name: llama-cpp-2
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { apiTokens, providerKeys, sessions, usageEvents, users } from '../src/db/schema.js';
-import { seedAdmin } from '../src/db/seed.js';
+import { apiTokens, models, providerKeys, sessions, usageEvents, users } from '../src/db/schema.js';
+import { seedAdmin, seedCatalog } from '../src/db/seed.js';
 import { getProviderKey } from '../src/providers.js';
 import { createToken, db, req, resetDb, signup, userWithToken } from './helpers.js';
 
@@ -113,6 +113,31 @@ describe('admin catalog', () => {
 
     expect((await req('/api/admin/models/openrouter/meta-llama-3.1-8b', { method: 'DELETE', cookie: adminCookie })).status).toBe(200);
     expect((await req('/api/admin/models/openrouter/meta-llama-3.1-8b', { method: 'DELETE', cookie: adminCookie })).status).toBe(404);
+  });
+});
+
+describe('admin catalog updates', () => {
+  it('leaves every field a PATCH omits as it was', async () => {
+    const model = {
+      id: 'deepgram/custom', kind: 'stt', provider: 'deepgram', upstream_model: 'nova-2', display_name: 'Custom',
+      streaming: true, price_per_min_usd: 0.5, cost_per_min_usd: 0.25, input_per_1m_usd: 1, output_per_1m_usd: 2, enabled: true, fallback_order: 7,
+    };
+    expect((await req('/api/admin/models', { method: 'POST', cookie: adminCookie, json: model })).status).toBe(201);
+    const patch = async (json: unknown) => (await (await req('/api/admin/models/deepgram/custom', { method: 'PATCH', cookie: adminCookie, json })).json()).model;
+    expect(await patch({ enabled: false })).toEqual({ ...model, enabled: false });
+    expect(await patch({ display_name: 'Renamed' })).toEqual({ ...model, enabled: false, display_name: 'Renamed' });
+  });
+});
+
+describe('the default catalog', () => {
+  it('is seeded only into an empty table, so a deleted default stays deleted', async () => {
+    const ids = async () => (await db.select().from(models)).map((m) => m.id);
+    await db.delete(models).where(eq(models.id, 'openai/gpt-transcribe'));
+    await seedCatalog();
+    expect(await ids()).not.toContain('openai/gpt-transcribe');
+    await db.delete(models);
+    await seedCatalog();
+    expect(await ids()).toContain('openai/gpt-transcribe');
   });
 });
 

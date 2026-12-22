@@ -31,15 +31,32 @@ fn hint_prompt(vocabulary: &[String], model: &str) -> String {
     out
 }
 
+/// OpenAI's 2026 models take the language and the vocabulary as lists, and reject the old `language`.
+fn takes_lists(model: &str) -> bool {
+    model.starts_with("gpt-transcribe") || model.starts_with("gpt-live-transcribe")
+}
+
+/// One of these characters in a keyword fails the whole request.
+fn keywords(vocabulary: &[String]) -> Vec<&str> {
+    vocabulary.iter().map(|w| w.trim()).filter(|w| !w.is_empty() && !w.contains(['<', '>', '\r', '\n'])).take(100).collect()
+}
+
 pub async fn transcribe(base: Option<&str>, key: Option<&str>, model: &str, req: &Request<'_>) -> Result<String> {
     let base = base.filter(|b| !b.trim().is_empty()).unwrap_or(DEFAULT_BASE).trim_end_matches('/');
     crate::endpoint::check(base)?;
     let file = reqwest::multipart::Part::bytes(to_wav(req.audio)).file_name("audio.wav").mime_str("audio/wav")?;
     let mut form = reqwest::multipart::Form::new().part("file", file).text("model", model.to_string()).text("response_format", "json");
-    if let Some(l) = req.language {
+    if takes_lists(model) {
+        if let Some(l) = req.language {
+            form = form.text("languages[]", l.to_string());
+        }
+        for w in keywords(req.vocabulary) {
+            form = form.text("keywords[]", w.to_string());
+        }
+    } else if let Some(l) = req.language {
         form = form.text("language", l.to_string());
     }
-    if !req.vocabulary.is_empty() {
+    if !req.vocabulary.is_empty() && !takes_lists(model) {
         // Whisper-style models use the prompt as spelling context.
         form = form.text("prompt", hint_prompt(req.vocabulary, model));
     }
@@ -63,13 +80,7 @@ pub async fn connect_realtime(base: Option<&str>, key: &str, model: &str, langua
     let _ = ws_base.set_scheme(if ws_base.scheme() == "https" { "wss" } else { "ws" });
     let url = format!("{}/realtime?intent=transcription", ws_base.as_str().trim_end_matches('/'));
     let mut ws = ws::connect(&url, &[("Authorization", &format!("Bearer {key}"))]).await?;
-    let mut transcription = json!({ "model": model });
-    if let Some(l) = language {
-        transcription["language"] = json!(l);
-    }
-    if !vocabulary.is_empty() {
-        transcription["prompt"] = json!(hint_prompt(vocabulary, model));
-    }
+    let transcription = realtime_transcription(model, language, vocabulary);
     // Manual turn handling: we commit once when the user releases the hotkey.
     let update = json!({
         "type": "session.update",
@@ -84,6 +95,24 @@ pub async fn connect_realtime(base: Option<&str>, key: &str, model: &str, langua
     });
     ws.send(Message::Text(update.to_string().into())).await?;
     Ok(ws)
+}
+
+fn realtime_transcription(model: &str, language: Option<&str>, vocabulary: &[String]) -> Value {
+    // gpt-transcribe's text only comes after the commit; its live twin sends it while you speak.
+    let model = if model == "gpt-transcribe" { "gpt-live-transcribe" } else { model };
+    let mut t = json!({ "model": model });
+    let lists = takes_lists(model);
+    match language {
+        Some(l) if lists => t["languages"] = json!([l]),
+        Some(l) => t["language"] = json!(l),
+        None => {}
+    }
+    match vocabulary {
+        [] => {}
+        v if lists => t["keywords"] = json!(keywords(v)),
+        v => t["prompt"] = json!(hint_prompt(v, model)),
+    }
+    t
 }
 
 pub async fn run_realtime(ws: Ws, mut audio: UnboundedReceiver<Vec<i16>>, on_partial: PartialFn) -> Result<String> {
@@ -137,6 +166,15 @@ mod tests {
     }
 
     #[test]
+    fn new_models_take_lists() {
+        let words = ["OpsTrellis".to_string(), "Vec<u8>".into()];
+        let t = realtime_transcription("gpt-transcribe", Some("de"), &words);
+        assert_eq!(t, json!({ "model": "gpt-live-transcribe", "languages": ["de"], "keywords": ["OpsTrellis"] }));
+        let t = realtime_transcription("gpt-4o-transcribe", Some("de"), &words[..1]);
+        assert_eq!(t, json!({ "model": "gpt-4o-transcribe", "language": "de", "prompt": "OpsTrellis" }));
+    }
+
+    #[test]
     fn host_names() {
         assert_eq!(host("https://api.groq.com/openai/v1"), "api.groq.com");
         assert_eq!(host("http://localhost:8000/v1"), "localhost:8000");
@@ -182,7 +220,7 @@ mod tests {
     async fn openai_live() {
         let key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY");
         let audio = super::super::sample_audio();
-        let text = transcribe(None, Some(&key), "gpt-4o-mini-transcribe", &Request { audio: &audio, language: Some("en"), vocabulary: &[] })
+        let text = transcribe(None, Some(&key), "gpt-transcribe", &Request { audio: &audio, language: Some("en"), vocabulary: &[] })
             .await
             .unwrap();
         assert!(text.to_lowercase().contains("yellow lamps"), "{text}");

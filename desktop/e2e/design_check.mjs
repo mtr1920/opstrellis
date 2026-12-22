@@ -188,6 +188,7 @@ function measure() {
     const props = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "rowGap", "columnGap", "borderTopLeftRadius"];
     if (!el.matches(AUTO_MARGIN)) props.push("marginTop", "marginRight", "marginBottom", "marginLeft");
     for (const p of props) {
+      if (p === "marginLeft" && el.matches(".model-count")) continue; // margin-left: auto
       const v = cs[p];
       if (!v || v === "normal" || v.endsWith("%") || v.includes(" ")) continue;
       const n = Math.abs(px(v));
@@ -300,11 +301,13 @@ try {
     await page.waitForTimeout(1600);
     shots[label] = (await page.screenshot()).toString("base64");
     const pill = await page.evaluate(() => {
-      const r = document.querySelector(".pill").getBoundingClientRect();
-      return [r.width, r.height];
+      const el = document.querySelector(".pill");
+      const r = el.getBoundingClientRect();
+      return { size: [r.width, r.height], workspace: !!el.querySelector(".pill-ws") };
     });
-    // The browser preview records hands-free, which is 280 wide (room for the timer); push-to-talk is 240.
-    check(`overlay pill is 280×44 hands-free (${label})`, pill[0] === 280 && pill[1] === 44 ? [] : [`pill is ${pill.join("×")}`]);
+    // The browser preview records hands-free: 280 wide, plus 64 for a workspace chip.
+    const wide = pill.workspace ? 344 : 280;
+    check(`overlay pill is ${wide}×44 hands-free (${label})`, pill.size[0] === wide && pill.size[1] === 44 ? [] : [`pill is ${pill.size.join("×")}`]);
     await ctx.close();
   }
   const ctx = await browser.newContext({ viewport: { width: 300, height: 128 }, deviceScaleFactor: 2 });

@@ -1,10 +1,10 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import Overlay from "./Overlay";
+import Overlay, { OverlayFailed } from "./Overlay";
 import "@fontsource-variable/inter";
 import "./styles.css";
-import { applyTheme, initialTheme, IS_MAC } from "./ui";
+import { applyTheme, ErrorBoundary, initialTheme, IS_MAC } from "./ui";
 
 const isOverlay = location.hash === "#overlay";
 if (isOverlay) document.documentElement.classList.add("overlay-window");
@@ -12,5 +12,7 @@ else if (IS_MAC && "__TAURI_INTERNALS__" in window) document.documentElement.cla
 applyTheme(initialTheme());
 
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>{isOverlay ? <Overlay /> : <App />}</StrictMode>,
+  <StrictMode>
+    {isOverlay ? <ErrorBoundary fallback={(_, reset) => <OverlayFailed reset={reset} />}><Overlay /></ErrorBoundary> : <App />}
+  </StrictMode>,
 );

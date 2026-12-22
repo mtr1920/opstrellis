@@ -360,6 +360,7 @@ pub async fn sync(app: &App) -> Result<(), Failure> {
             // As `cloud::status` does: the token is no longer valid, unless a sign-in replaced it meanwhile.
             if app.secrets.get("cloud").is_some_and(|now| Some(now) == sent_with) {
                 let _ = app.secrets.delete("cloud");
+                let _ = app.db.clear_usage();
                 changed |= forget(&app.db).unwrap_or(false);
                 let _ = app.handle.emit("cloud-status", crate::cloud::CloudStatus::default());
             }

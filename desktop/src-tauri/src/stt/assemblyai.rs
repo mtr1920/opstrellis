@@ -1,4 +1,4 @@
-//! AssemblyAI: batch (upload + transcript + poll) and Universal-Streaming v3 WebSocket.
+//! AssemblyAI: batch (upload + transcript + poll) and streaming v3 WebSocket.
 //! https://www.assemblyai.com/docs/api-reference/streaming-api/streaming-api
 
 use super::ws::{self, Message, Ws};
@@ -20,10 +20,9 @@ pub async fn transcribe(key: &str, model: &str, req: &Request<'_>) -> Result<Str
         .await?;
     let upload_url = up["upload_url"].as_str().ok_or_else(|| anyhow!("assemblyai: upload failed"))?;
     let mut body = json!({ "audio_url": upload_url, "punctuate": true, "format_text": true });
-    // Streaming model names ("universal-streaming…") aren't valid for batch; let the API pick its default.
-    if !model.is_empty() && !model.contains("streaming") {
-        body["speech_model"] = json!(model);
-    }
+    // A streaming-only model isn't valid here. For a language it doesn't know, the API uses Universal-2.
+    let streaming_only = model.contains("streaming") || model.contains("realtime");
+    body["speech_models"] = json!([if model.is_empty() || streaming_only { "assemblyai-stt-3-7" } else { model }]);
     match req.language {
         Some(l) => body["language_code"] = json!(l),
         None => body["language_detection"] = json!(true),
@@ -51,15 +50,29 @@ pub async fn transcribe(key: &str, model: &str, req: &Request<'_>) -> Result<Str
     Err(anyhow!("assemblyai: timed out"))
 }
 
-pub async fn connect(key: &str, model: &str, vocabulary: &[String]) -> Result<Ws> {
-    let mut url = format!("wss://streaming.assemblyai.com/v3/ws?sample_rate={SAMPLE_RATE}&encoding=pcm_s16le&format_turns=true");
-    if model.starts_with("universal-streaming") {
-        url.push_str(&format!("&speech_model={model}"));
+/// The languages its realtime models know. Others are transcribed after recording, by a model that knows them.
+const STREAMED: &[&str] = &[
+    "af", "ar", "yue", "ca", "da", "nl", "en", "et", "fi", "fr", "gl", "de", "he", "hi", "it", "ja", "ko", "zh", "mr", "no", "nn", "fa", "pt", "ro", "ru", "es",
+    "sv", "tr", "ur", "vi", "xh", "zu",
+];
+
+fn stream_url(model: &str, language: Option<&str>, vocabulary: &[String]) -> Result<String> {
+    // Batch model names aren't valid here.
+    let model = if model.contains("realtime") || model == "universal-3-6-pro" { model } else { "assemblyai-stt-3-7-realtime" };
+    let list = |v: &[&str]| anyhow::Ok(urlencoding::encode(&serde_json::to_string(v)?).into_owned());
+    let mut url = format!("wss://streaming.assemblyai.com/v3/ws?sample_rate={SAMPLE_RATE}&encoding=pcm_s16le&speech_model={}", urlencoding::encode(model));
+    if let Some(l) = language {
+        anyhow::ensure!(STREAMED.contains(&l), "assemblyai: no live transcription in this language");
+        url.push_str(&format!("&language_codes={}", list(&[l])?));
     }
     if !vocabulary.is_empty() {
-        url.push_str(&format!("&keyterms_prompt={}", urlencoding::encode(&serde_json::to_string(&vocabulary)?)));
+        url.push_str(&format!("&keyterms_prompt={}", list(&vocabulary.iter().take(100).map(String::as_str).collect::<Vec<_>>())?));
     }
-    ws::connect(&url, &[("Authorization", key)]).await
+    Ok(url)
+}
+
+pub async fn connect(key: &str, model: &str, language: Option<&str>, vocabulary: &[String]) -> Result<Ws> {
+    ws::connect(&stream_url(model, language, vocabulary)?, &[("Authorization", key)]).await
 }
 
 pub async fn run(ws: Ws, mut audio: UnboundedReceiver<Vec<i16>>, on_partial: PartialFn) -> Result<String> {
@@ -108,6 +121,14 @@ fn join(turns: &BTreeMap<u64, String>) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn streams_with_a_streaming_model_in_the_chosen_language() {
+        let url = stream_url("assemblyai-stt-3-7", Some("es"), &["Ops & Co".into()]).unwrap();
+        assert!(url.contains("&speech_model=assemblyai-stt-3-7-realtime&language_codes=%5B%22es%22%5D&keyterms_prompt=%5B%22Ops%20%26%20Co%22%5D"), "{url}");
+        assert!(!stream_url("universal-3-6-pro", None, &[]).unwrap().contains("language"));
+        assert!(stream_url("assemblyai-stt-3-7", Some("pl"), &[]).is_err(), "transcribed after recording instead");
+    }
+
     #[tokio::test]
     async fn streaming_protocol() {
         let script = vec![
@@ -133,7 +154,7 @@ mod tests {
     async fn assemblyai_live() {
         let key = std::env::var("ASSEMBLYAI_API_KEY").expect("ASSEMBLYAI_API_KEY");
         let audio = super::super::sample_audio();
-        let text = transcribe(&key, "universal", &Request { audio: &audio, language: None, vocabulary: &["OpsTrellis".into()] }).await.unwrap();
+        let text = transcribe(&key, "assemblyai-stt-3-7", &Request { audio: &audio, language: None, vocabulary: &["OpsTrellis".into()] }).await.unwrap();
         assert!(text.to_lowercase().contains("yellow lamps"), "{text}");
     }
 }

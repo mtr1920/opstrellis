@@ -122,18 +122,19 @@ admin.patch('/users/:id', async (c) => {
 
 // ---------- model catalog ----------
 
+// No zod defaults: they apply under .partial() too and reset what a PATCH omits. POST gets the column defaults.
 const modelFields = {
   kind: z.enum(['stt', 'llm']),
   provider: storableText().trim().min(1).max(50),
   upstream_model: storableText().trim().min(1).max(200),
   display_name: storableText().trim().min(1).max(100),
-  streaming: z.boolean().default(false),
-  price_per_min_usd: z.number().min(0).default(0),
-  cost_per_min_usd: z.number().min(0).default(0),
-  input_per_1m_usd: z.number().min(0).default(0),
-  output_per_1m_usd: z.number().min(0).default(0),
-  enabled: z.boolean().default(true),
-  fallback_order: z.number().int().min(0).max(10_000).default(100),
+  streaming: z.boolean().optional(),
+  price_per_min_usd: z.number().min(0).optional(),
+  cost_per_min_usd: z.number().min(0).optional(),
+  input_per_1m_usd: z.number().min(0).optional(),
+  output_per_1m_usd: z.number().min(0).optional(),
+  enabled: z.boolean().optional(),
+  fallback_order: z.number().int().min(0).max(10_000).optional(),
 };
 
 type ModelInput = Partial<z.infer<z.ZodObject<typeof modelFields>>>;

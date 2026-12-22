@@ -91,6 +91,37 @@ impl Provider {
             && self.entry.streaming
     }
 
+    /// The longest recording to send at once: Google's and Azure's short-audio APIs refuse more than
+    /// a minute, OpenAI-style servers more than 25 MB, and local models repeat themselves.
+    fn max_samples(&self) -> usize {
+        let secs = match self.entry.provider {
+            ProviderKind::Local => 30,
+            ProviderKind::Google | ProviderKind::Azure => 55,
+            ProviderKind::Openai | ProviderKind::Cloud => 10 * 60,
+            ProviderKind::Deepgram | ProviderKind::Assemblyai | ProviderKind::Elevenlabs => return usize::MAX,
+        };
+        secs * crate::audio::SAMPLE_RATE as usize
+    }
+
+    /// Transcribes a recording of any length, in parts where the provider needs that; `timeout` is
+    /// for each part. Any part failing fails the whole.
+    pub async fn transcribe_long(&self, req: &Request<'_>, timeout: Duration) -> Result<String> {
+        use futures_util::{StreamExt, TryStreamExt};
+        let part = |audio| async move {
+            let req = Request { audio, ..*req };
+            tokio::time::timeout(timeout, self.transcribe(&req)).await.unwrap_or_else(|_| Err(anyhow!("timed out")))
+        };
+        if req.audio.len() <= self.max_samples() {
+            return part(req.audio).await;
+        }
+        let (audio, max) = (req.audio.to_vec(), self.max_samples());
+        let parts = tokio::task::spawn_blocking(move || crate::recovery::segments(&audio, max)).await?.into_iter().map(|r| part(&req.audio[r]));
+        // The cloud server runs a user's requests one at a time, so more would only use up their timeout.
+        let at_once = if matches!(self.entry.provider, ProviderKind::Local | ProviderKind::Cloud) { 1 } else { 4 };
+        let texts: Vec<String> = futures_util::stream::iter(parts).buffered(at_once).try_collect().await?;
+        Ok(texts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "))
+    }
+
     pub async fn transcribe(&self, req: &Request<'_>) -> Result<String> {
         if req.audio.is_empty() {
             return Ok(String::new());
@@ -121,7 +152,7 @@ impl Provider {
                 tokio::spawn(deepgram::run(ws, rx, on_partial))
             }
             ProviderKind::Assemblyai => {
-                let ws = assemblyai::connect(&key, &model, &vocabulary).await?;
+                let ws = assemblyai::connect(&key, &model, language.as_deref(), &vocabulary).await?;
                 tokio::spawn(assemblyai::run(ws, rx, on_partial))
             }
             ProviderKind::Openai => {
@@ -237,6 +268,55 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let e = super::send(super::HTTP.get(format!("http://{closed}/v1/listen?keyterm=Project%20Falcon"))).await.unwrap_err();
         assert!(!format!("{e:#} {e:?}").contains("Falcon"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn long_recordings_are_sent_in_parts() {
+        use super::*;
+        use crate::audio::SAMPLE_RATE;
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, sizes) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let (mut s, tx) = (s.unwrap(), tx.clone());
+                std::thread::spawn(move || {
+                    let (mut data, mut buf) = (Vec::new(), vec![0u8; 1 << 16]);
+                    let (head, length) = loop {
+                        let n = s.read(&mut buf).unwrap();
+                        data.extend_from_slice(&buf[..n]);
+                        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let text = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                            let length = text.lines().find_map(|l| l.strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap();
+                            break (end + 4, length);
+                        }
+                    };
+                    while data.len() < head + length {
+                        let n = s.read(&mut buf).unwrap();
+                        data.extend_from_slice(&buf[..n]);
+                    }
+                    // The short last part answers first; the texts must still come back in order.
+                    let body = if length > 10_000_000 {
+                        std::thread::sleep(Duration::from_millis(200));
+                        r#"{"text":"first"}"#
+                    } else {
+                        r#"{"text":"second"}"#
+                    };
+                    tx.send(length).unwrap();
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let entry = crate::settings::SttEntry { id: "a".into(), provider: ProviderKind::Openai, model: "whisper-1".into(), base_url: Some(base), region: None, streaming: false, enabled: true };
+        let p = Provider { entry, key: Some("k".into()), models_dir: Default::default() };
+        let audio: Vec<i16> = (0..11 * 60 * SAMPLE_RATE as usize).map(|i| ((i as f64 * 0.05).sin() * 3000.0) as i16).collect();
+        let req = Request { audio: &audio, language: None, vocabulary: &[] };
+        assert_eq!(p.transcribe_long(&req, Duration::from_secs(20)).await.unwrap(), "first second");
+        let sizes: Vec<usize> = sizes.try_iter().collect();
+        assert!(sizes.len() == 2 && sizes.iter().all(|s| *s < 25_000_000), "{sizes:?}");
+        let short = Request { audio: &audio[..SAMPLE_RATE as usize], ..req };
+        assert_eq!(p.transcribe_long(&short, Duration::from_secs(20)).await.unwrap(), "second");
     }
 
     #[tokio::test]

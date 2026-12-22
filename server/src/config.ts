@@ -68,6 +68,8 @@ export const config = {
   maxAudioBytes: 25 * 1024 * 1024,
   /** How long an early-rejected upload is read and dropped before the answer goes out anyway. */
   uploadDrainMs: 30_000,
+  /** Upstream time budgets. A desktop gives up on speech after 45 s and on AI polish after 10 s, so fallback must happen within that. */
+  upstream: { sttAttemptMs: 20_000, sttChainMs: 40_000, sttLastMinMs: 10_000, llmAttemptMs: 5000, llmAttemptMaxMs: 20_000, llmLastMs: 60_000 },
   sessionDays: 30,
 };
 

@@ -1,10 +1,12 @@
 import { serveStatic } from '@hono/node-server/serve-static';
+import { sql } from 'drizzle-orm';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { secureHeaders } from 'hono/secure-headers';
 import type { AppEnv } from './auth.js';
 import { config } from './config.js';
+import { db } from './db/index.js';
 import { ApiError, apiError, jsonBodyLimit } from './lib/http.js';
 import { admin } from './routes/admin.js';
 import { api } from './routes/api.js';
@@ -12,11 +14,27 @@ import { authRoutes } from './routes/auth.js';
 import { gateway } from './routes/gateway.js';
 import { team } from './routes/team.js';
 
+/** Under the Docker healthcheck's 3 s timeout. */
+const HEALTH_TIMEOUT_MS = 2000;
+
+async function databaseUp(): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => (timer = setTimeout(reject, HEALTH_TIMEOUT_MS)));
+  try {
+    await Promise.race([db.execute(sql`select 1`), timeout]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createApp() {
   const app = new Hono<AppEnv>();
   app.use('*', secureHeaders({ crossOriginResourcePolicy: false }));
 
-  app.get('/healthz', (c) => c.json({ ok: true }));
+  app.get('/healthz', async (c) => ((await databaseUp()) ? c.json({ ok: true }) : c.json({ ok: false }, 503)));
   // JSON bodies under /api are small; usage uploads and Stripe webhooks set their own 1 MB limit.
   const smallBody = jsonBodyLimit(64 * 1024);
   const ownLimit = new Set(['/api/usage', '/api/stripe/webhook']);

@@ -10,10 +10,29 @@ export type PlanId = keyof typeof PLANS;
 
 type BillingUser = Pick<User, 'plan' | 'planStatus' | 'periodStart' | 'periodEnd'>;
 
-/** The Stripe subscription period when we know it and it covers `now`, else the UTC calendar month. */
-export function currentPeriod(user: BillingUser, now = new Date()): { start: Date; end: Date } {
-  if (user.periodStart && user.periodEnd && user.periodStart <= now && now < user.periodEnd) {
-    return { start: user.periodStart, end: user.periodEnd };
+/** `months` after `d`, clamped to the end of a shorter month (31 Jan -> 28 Feb). */
+function addMonths(d: Date, months: number): Date {
+  const r = new Date(d);
+  r.setUTCMonth(r.getUTCMonth() + months, 1);
+  const lastDay = new Date(Date.UTC(r.getUTCFullYear(), r.getUTCMonth() + 1, 0)).getUTCDate();
+  r.setUTCDate(Math.min(d.getUTCDate(), lastDay));
+  return r;
+}
+
+/**
+ * The Stripe subscription period when we know it and it covers `now`, else the UTC calendar month.
+ * A linked subscription whose period ended but whose renewal webhook has not arrived gets a
+ * provisional monthly period from the old end, so usage already counted is not counted again.
+ */
+export function currentPeriod(user: BillingUser & Pick<User, 'stripeSubscriptionId'>, now = new Date()): { start: Date; end: Date } {
+  const { periodStart, periodEnd } = user;
+  if (periodStart && periodEnd && periodStart <= now) {
+    if (now < periodEnd) return { start: periodStart, end: periodEnd };
+    if (user.stripeSubscriptionId) {
+      let n = 1;
+      while (addMonths(periodEnd, n) <= now) n++;
+      return { start: addMonths(periodEnd, n - 1), end: addMonths(periodEnd, n) };
+    }
   }
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { sql } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { req, resetDb, userWithToken } from './helpers.js';
+import { db, req, resetDb, userWithToken } from './helpers.js';
 
 beforeAll(resetDb);
 
@@ -92,6 +93,34 @@ describe('POST /api/usage limits', () => {
     expect((await req('/api/usage', { token: (await userWithToken()).token, json: { events: [] } })).status).toBe(200);
   });
 
+  it('accepts 20,000 events per account in 24 hours, and duplicates beyond that', async () => {
+    const { token, user } = await userWithToken();
+    const first = event();
+    expect((await req('/api/usage', { token, json: { events: [first] } })).status).toBe(200);
+    await db.execute(sql`insert into usage_events (id, user_id, source, mode, provider, model, received_at)
+      select gen_random_uuid(), ${user.id}, 'client', 'byok', 'p', 'm', now() from generate_series(1, 19998)`);
+    const last = event();
+    expect((await req('/api/usage', { token, json: { events: [last] } })).status).toBe(200); // the 20,000th
+
+    const over = await req('/api/usage', { token, json: { events: [first, event()] } });
+    expect(over.status).toBe(429);
+    expect((await over.json()).error).toBe('usage_limit');
+    expect(await (await req('/api/usage', { token, json: { events: [first, last] } })).json()).toEqual({ accepted: 0, duplicates: 2 });
+    // the client's timestamp does not move an event out of the window
+    expect((await req('/api/usage', { token, json: { events: [event({ created_at: daysAgo(30) })] } })).status).toBe(429);
+    expect((await req('/api/usage', { token: (await userWithToken()).token, json: { events: [event()] } })).status).toBe(200);
+
+    await db.execute(sql`update usage_events set received_at = received_at - interval '25 hours' where user_id = ${user.id}`);
+    expect((await req('/api/usage', { token, json: { events: [event()] } })).status).toBe(200);
+  });
+
+  it('limits GET /api/stats to 60 a minute per user', async () => {
+    const { token } = await userWithToken();
+    for (let i = 0; i < 60; i++) expect((await req('/api/stats', { token })).status).toBe(200);
+    expect((await req('/api/stats', { token })).status).toBe(429);
+    expect((await req('/api/stats', { token: (await userWithToken()).token })).status).toBe(200);
+  });
+
   it('answers 413 (not 500) for a body over 1 MB', async () => {
     const { token } = await userWithToken();
     const res = await req('/api/usage', { token, body: JSON.stringify({ events: [], pad: 'x'.repeat(1024 * 1024) }), headers: { 'content-type': 'application/json' } });
@@ -149,17 +178,17 @@ describe('GET /api/catalog and /api/me', () => {
     const res = await (await req('/api/catalog')).json();
     const nova = res.models.find((m: any) => m.id === 'deepgram/nova-3');
     expect(nova).toMatchObject({ kind: 'stt', provider: 'deepgram', streaming: true, price_per_min_usd: 0.02 });
-    const haiku = res.models.find((m: any) => m.id === 'anthropic/claude-haiku-4-5');
-    expect(haiku).toMatchObject({ kind: 'llm', input_per_1m_usd: 1, output_per_1m_usd: 5 });
+    const haiku = res.models.find((m: any) => m.id === 'anthropic/claude-haiku-5-5');
+    expect(haiku).toMatchObject({ kind: 'llm', input_per_1m_usd: 0.1, output_per_1m_usd: 0.5 });
     expect(res.plans.map((p: any) => p.id)).toEqual(['free', 'pro']);
   });
 
   it('sets the preferred models', async () => {
     const { token } = await userWithToken();
-    const me = await (await req('/api/me', { token, method: 'PATCH', json: { preferred_model: 'local/moonshine-tiny-en', preferred_llm: 'openai/gpt-4o-mini' } })).json();
+    const me = await (await req('/api/me', { token, method: 'PATCH', json: { preferred_model: 'local/moonshine-tiny-en', preferred_llm: 'openai/gpt-6-luna' } })).json();
     expect(me.preferred_model).toBe('local/moonshine-tiny-en');
-    expect(me.preferred_llm).toBe('openai/gpt-4o-mini');
-    expect((await req('/api/me', { token, method: 'PATCH', json: { preferred_model: 'openai/gpt-4o-mini' } })).status).toBe(400);
+    expect(me.preferred_llm).toBe('openai/gpt-6-luna');
+    expect((await req('/api/me', { token, method: 'PATCH', json: { preferred_model: 'openai/gpt-6-luna' } })).status).toBe(400);
     expect(me.period.start < me.period.end).toBe(true);
   });
 });

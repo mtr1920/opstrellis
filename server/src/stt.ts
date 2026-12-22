@@ -16,6 +16,8 @@ export interface SttRequest {
   language?: string;
   prompt?: string;
   key: string | null;
+  /** Ends the whole attempt, every request of it included. */
+  signal?: AbortSignal;
 }
 export interface SttResult {
   text: string;
@@ -26,8 +28,10 @@ export class UpstreamError extends Error {}
 
 const TIMEOUT_MS = 60_000;
 
-async function call(url: string, init: RequestInit): Promise<any> {
-  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+const signalOf = (r: SttRequest) => r.signal ?? AbortSignal.timeout(TIMEOUT_MS);
+
+async function call(url: string, init: RequestInit, signal: AbortSignal): Promise<any> {
+  const res = await fetch(url, { ...init, signal });
   const body = await res.text();
   if (!res.ok) throw new UpstreamError(`${new URL(url).host} ${res.status}: ${body.slice(0, 300)}`);
   try {
@@ -60,13 +64,19 @@ function openaiCompatible(provider: string, defaultBase: string) {
     form.set('file', blob(r), r.filename);
     form.set('model', r.upstreamModel);
     form.set('response_format', 'json');
-    if (r.language) form.set('language', r.language);
-    if (r.prompt) form.set('prompt', r.prompt);
+    if (r.upstreamModel.startsWith('gpt-transcribe')) {
+      // Takes lists; the old `language` must not be sent, and a keyword with < or > fails the request.
+      if (r.language) form.set('languages[]', r.language);
+      for (const t of keyterms(r.prompt).filter((t) => !/[<>\r]/.test(t))) form.append('keywords[]', t);
+    } else {
+      if (r.language) form.set('language', r.language);
+      if (r.prompt) form.set('prompt', r.prompt);
+    }
     const json = await call(`${baseUrl(provider, defaultBase)}/audio/transcriptions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${requireKey(r.key, provider)}` },
       body: form,
-    });
+    }, signalOf(r));
     return { text: String(json.text ?? ''), language: json.language };
   };
 }
@@ -81,7 +91,7 @@ async function deepgram(r: SttRequest): Promise<SttResult> {
     method: 'POST',
     headers: { authorization: `Token ${requireKey(r.key, 'deepgram')}`, 'content-type': r.mimeType },
     body: new Uint8Array(r.audio),
-  });
+  }, signalOf(r));
   const channel = json.results?.channels?.[0];
   return { text: channel?.alternatives?.[0]?.transcript ?? '', language: channel?.detected_language ?? r.language };
 }
@@ -90,29 +100,29 @@ async function deepgram(r: SttRequest): Promise<SttResult> {
 async function assemblyai(r: SttRequest): Promise<SttResult> {
   const base = `${baseUrl('assemblyai', 'https://api.assemblyai.com')}/v2`;
   const authorization = requireKey(r.key, 'assemblyai');
+  const signal = signalOf(r);
   const upload = await call(`${base}/upload`, {
     method: 'POST',
     headers: { authorization, 'content-type': 'application/octet-stream' },
     body: new Uint8Array(r.audio),
-  });
+  }, signal);
   const terms = keyterms(r.prompt);
   const created = await call(`${base}/transcript`, {
     method: 'POST',
     headers: { authorization, 'content-type': 'application/json' },
     body: JSON.stringify({
       audio_url: upload.upload_url,
-      speech_model: r.upstreamModel,
+      // 'universal' is the name in catalogs seeded before 2027.
+      speech_models: [r.upstreamModel === 'universal' ? 'universal-2' : r.upstreamModel],
       ...(r.language ? { language_code: r.language } : { language_detection: true }),
       ...(terms.length ? { keyterms_prompt: terms } : {}),
     }),
-  });
-  const deadline = Date.now() + TIMEOUT_MS;
+  }, signal);
   for (let t = created; ; ) {
     if (t.status === 'completed') return { text: t.text ?? '', language: t.language_code };
     if (t.status === 'error') throw new UpstreamError(`assemblyai: ${t.error}`);
-    if (Date.now() > deadline) throw new UpstreamError('assemblyai: timed out');
     await new Promise((res) => setTimeout(res, 500));
-    t = await call(`${base}/transcript/${created.id}`, { headers: { authorization } });
+    t = await call(`${base}/transcript/${created.id}`, { headers: { authorization } }, signal);
   }
 }
 
@@ -126,7 +136,7 @@ async function elevenlabs(r: SttRequest): Promise<SttResult> {
     method: 'POST',
     headers: { 'xi-api-key': requireKey(r.key, 'elevenlabs') },
     body: form,
-  });
+  }, signalOf(r));
   return { text: json.text ?? '', language: json.language_code };
 }
 
@@ -154,7 +164,7 @@ async function google(r: SttRequest): Promise<SttResult> {
       },
       audio: { content: r.audio.toString('base64') },
     }),
-  });
+  }, signalOf(r));
   const text = (json.results ?? []).map((x: any) => x.alternatives?.[0]?.transcript ?? '').join(' ');
   return { text: text.replace(/\s+/g, ' ').trim(), language: json.results?.[0]?.languageCode };
 }
@@ -174,7 +184,7 @@ async function azure(r: SttRequest): Promise<SttResult> {
       accept: 'application/json',
     },
     body: new Uint8Array(r.audio),
-  });
+  }, signalOf(r));
   if (json.RecognitionStatus !== 'Success') throw new UpstreamError(`azure: ${json.RecognitionStatus}`);
   return { text: json.DisplayText ?? '', language: locale(r.language) };
 }
@@ -224,6 +234,9 @@ export const LOCAL_WINDOW_SECONDS = 30;
 /** Local decodes running or waiting across all users; each waiting one holds its upload in memory. */
 export const MAX_LOCAL_JOBS = 4;
 
+/** The self-hosted model is English only; it would answer another language with invented English. */
+export const localKnows = (language: string | undefined) => !language || /^en(-|$)/i.test(language);
+
 async function local(r: SttRequest): Promise<SttResult> {
   const wav = parseWav(r.audio);
   if (!wav) throw new UpstreamError('local: requires WAV audio (16 kHz mono PCM16 recommended)');
@@ -237,6 +250,7 @@ async function local(r: SttRequest): Promise<SttResult> {
       const parts: string[] = [];
       // Plain cuts at the window boundary: a word spoken across it may be split or lost.
       for (let at = 0; at < samples.length; at += size) {
+        r.signal?.throwIfAborted(); // a native decode cannot be interrupted, only the next one skipped
         const stream = rec.createStream();
         stream.acceptWaveform({ samples: samples.slice(at, at + size), sampleRate: wav.sampleRate });
         const text = String((await rec.decodeAsync(stream)).text ?? '').trim();
