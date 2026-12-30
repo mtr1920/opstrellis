@@ -40,10 +40,13 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 dirs = "6"
 bzip2 = "0.6"
+flate2 = "1"
 tar = "0.4"
 base64 = "0.22"
 sha2 = "0.10"
 urlencoding = "2"
+# TinyASR, vendored: its crates.io release is GPL-3.0 (vendor/tinyasr/README.md).
+tinyasr = { path = "vendor/tinyasr" }
 # Local AI polish (S1-mini): llama.cpp, statically linked, CPU by default.
 llama-cpp-2 = { version = "=0.1.158", default-features = false }
 
@@ -56,6 +59,10 @@ macos-accessibility-client = "0.0.1"
 # Link sherpa-onnx statically on macOS so there are no dylibs to bundle as frameworks.
 sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["static"] }
 llama-cpp-2 = { version = "=0.1.158", default-features = false, features = ["metal"] }
+
+# Unoptimized, it is far slower than speech.
+[profile.dev.package.tinyasr]
+opt-level = 3
 
 [profile.release]
 lto = true

@@ -10,6 +10,7 @@ mod google;
 pub mod live;
 pub mod local;
 mod openai;
+mod tiny;
 mod ws;
 
 use crate::settings::{ProviderKind, SttEntry};

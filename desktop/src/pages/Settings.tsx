@@ -94,7 +94,7 @@ export default function SettingsPage(props: Props) {
             <Microphone {...props} />
             <Row title="Spoken language" desc="Setting it explicitly is faster and more accurate than detection.">
               <select value={settings.language} onChange={(e) => set("language", e.target.value)}>
-                {LANGUAGES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+                {spokenLanguages(settings, models).map(([code, name]) => <option key={code} value={code}>{name}</option>)}
               </select>
             </Row>
           </SettingsSection>
@@ -718,6 +718,13 @@ function nativeName(code: string) {
 }
 /** Languages most people dictate in, listed first after the user's own. */
 const COMMON_LANGUAGES = ["en", "hi", "es", "fr", "de", "zh", "ja", "pt", "ar", "ru", "bn", "ko", "it", "ta", "te", "mr", "ur"];
+
+/** The common languages, then the others the local models in use know, and always the one that is set. */
+function spokenLanguages({ language, sttChain }: SettingsProps["settings"], models: LocalModel[]): [string, string][] {
+  const inUse = models.filter((m) => m.installed && sttChain.some((e) => e.enabled && e.provider === "local" && e.model === m.id));
+  const more = new Set([...inUse.flatMap((m) => m.langs), language].filter((l) => !LANGUAGES.some(([code]) => code === l)));
+  return [...LANGUAGES, ...[...more].map((l): [string, string] => [l, languageName(l)]).sort((a, b) => a[1].localeCompare(b[1]))];
+}
 
 /** Where a local model sits in the provider chain: the first enabled local entry using it, if any. */
 function chainRole(chain: SttEntry[], id: string): "Primary" | "Fallback" | null {

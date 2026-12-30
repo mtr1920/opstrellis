@@ -91,8 +91,8 @@ would add a second copy, an AppImage). Your settings, history, models and keys a
 
 ## First five minutes
 
-1. **Open OpsTrellis.** Onboarding suggests the offline *Moonshine Tiny* model (about 100 MB), so
-   you can dictate without any account or API key.
+1. **Open OpsTrellis.** Onboarding suggests a small offline *TinyASR* model for your language (about
+   40 MB), so you can dictate without any account or API key.
 2. **Allow permissions (macOS).** Microphone; **Accessibility** to paste into other apps; and
    **Input Monitoring** only if you use a single key such as 🌐 fn as your shortcut. You can
    check them any time in Settings → Permissions.
@@ -177,7 +177,7 @@ would add a second copy, an AppImage). Your settings, history, models and keys a
 | Workspaces (repo-aware dictation) | Add project folders (Settings → Workspaces). In code editors, terminals and AI prompts, the workspace named in the window title (or the only one you added; the pill shows it) helps in three ways: up to 40 of its file and code names go to your transcription provider as hints; with AI polish (not the offline model) the code names you said are listed for the model, which spells them exactly only where you mean that code (`retranscribe_history`) and leaves ordinary phrases alone; and in AI prompts "at sign pipeline dot rs" or "@pipeline.rs" becomes `@desktop/src-tauri/src/pipeline.rs` when exactly one file has that name. Optional, off by default: write names said as words as code without AI ("user session store" → `UserSessionStore`), in editors and terminals only. That rule can't tell a name from a phrase, so it also rewrites ordinary words that match a name in your code ("plain text" → `plain_text`); your dictionary and snippets always win. Indexing reads folders directly and never runs git or anything else: it skips hidden, dependency and build folders and what simple `.gitignore` rules exclude (names, `*` globs, `/anchored`, `**/name`; negations and other patterns are skipped), keeps at most 20 000 files and only file names and the type, function and constant names declared in source files (not local variables or tests), never contents. File names with spaces or punctuation are never sent or used. Re-indexed in the background when 10 minutes old. |
 | Notetaker | Records meetings from the mic, optionally plus system audio (PulseAudio monitor or BlackHole) transcribed on its own, so the transcript reads `Me:` / `Them:`. Transcribes while recording and saves the note as it goes, so a crash or quit can't lose the meeting, then adds an AI summary (General, Sales call, Interview, 1:1, Standup). Then drafts a follow-up email or a CRM note, or copies the action items. |
 | History and Insights | Search and correct past dictations, compare the original transcript with the polished text, polish again with AI. If every speech provider fails, the recording is kept so you can retry it from History or the tray; optionally recordings are kept on disk for about a day so any recent dictation can be transcribed again. Insights shows words, WPM, fixes, streaks, a heatmap and app categories. |
-| Multilingual | Auto-detect or a fixed language. Multilingual local models: Whisper (99 languages), Parakeet v3 (25 European languages) and SenseVoice. |
+| Multilingual | Auto-detect or a fixed language. Multilingual local models: TinyASR (small models for 73 languages, one to six each), Whisper (99 languages), Parakeet v3 (25 European languages) and SenseVoice. |
 | Speak one language, write another | Optional, per app category (Style → Write in): speak Hindi, Hinglish or any mix and AI polish writes English, or any of 27 languages. Names, code, URLs and your dictionary terms aren't translated; History keeps what you said. Needs a cloud or OpenAI-compatible AI provider; never in a plain terminal shell. If the AI is unavailable, the untranslated text is inserted and the pill says so. |
 
 </details>
@@ -187,7 +187,7 @@ would add a second copy, an AppImage). Your settings, history, models and keys a
 
 | Speech-to-text provider | Batch | Streaming |
 |---|---|---|
-| Local models (sherpa-onnx): Moonshine, Parakeet, Whisper, SenseVoice | Yes | Live text |
+| Local models: TinyASR, Parakeet, Whisper, Moonshine, SenseVoice and more | Yes | Live text |
 | OpenAI and any OpenAI-compatible endpoint (Groq, Fireworks, speaches, whisper.cpp, vLLM) | Yes | Yes |
 | Deepgram | Yes | Yes |
 | AssemblyAI | Yes | Yes |

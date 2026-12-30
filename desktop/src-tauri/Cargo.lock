@@ -3798,6 +3798,7 @@ dependencies = [
  "dirs 6.0.0",
  "enigo",
  "env_logger",
+ "flate2",
  "futures-util",
  "gtk",
  "hound",
@@ -3820,6 +3821,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tinyasr",
  "tokio",
  "tokio-tungstenite",
  "urlencoding",
@@ -5865,6 +5867,10 @@ dependencies = [
  "num-conv",
  "time-core",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

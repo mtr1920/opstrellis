@@ -1,6 +1,8 @@
-//! Offline speech recognition with sherpa-onnx. Models are downloaded on demand, mostly from the
-//! sherpa-onnx GitHub releases, and kept loaded after first use (loading takes 0.1–10 s).
+//! Offline speech recognition with sherpa-onnx, and with TinyASR's own engine for its models
+//! (`tiny`). Models are downloaded on demand, mostly from the sherpa-onnx GitHub releases, and kept
+//! loaded after first use (loading takes 0.1–10 s).
 
+use super::tiny::{self, Tiny};
 use super::Request;
 use crate::audio::SAMPLE_RATE;
 use anyhow::{anyhow, Context, Result};
@@ -27,6 +29,8 @@ enum Family {
     Canary,
     Qwen3,
     Cohere,
+    /// Telegram's TinyASR, not run by sherpa-onnx: the model's file name on Hugging Face.
+    TinyAsr(&'static str),
 }
 
 pub struct ModelInfo {
@@ -45,13 +49,15 @@ pub struct ModelInfo {
     pub host: Option<&'static str>,
     family: Family,
     /// SHA-256 of the archive: GitHub's release asset digest, or for older uploads the release's checksum.txt.
+    /// TinyASR: of its compressed model file.
     sha256: &'static str,
 }
 
 const NONE: &[&str] = &[];
 const EN: &[&str] = &["en"];
 const EUROPEAN: &[&str] = &["bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk"];
-const EUROPEAN_NOT_EN_RU: &[&str] = &["bg", "hr", "cs", "da", "nl", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "uk"];
+/// Where Parakeet Ultra is the pick: its languages without a dedicated or better small model.
+const ULTRA_PICKS: &[&str] = &["hr", "cs", "da", "nl", "et", "fi", "fr", "de", "it", "mt", "pl", "pt", "ro", "es", "sv", "uk"];
 const WHISPER: &[&str] = &[
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it", "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs",
     "ro", "da", "hu", "ta", "no", "th", "ur", "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn", "et", "mk",
@@ -77,9 +83,9 @@ const OMNILINGUAL: &[&str] = &[
     "zu", "xh", "so", "sw", "my", "km", "lo", "si", "jv", "su", "ceb", "tt", "ba", "ka", "hy", "mai", "bho", "brx", "kok", "doi", "mni",
 ];
 /// Where Whisper Turbo is the pick: languages with no stronger model here.
-const TURBO_PICKS: &[&str] = &["ko", "ar", "tr", "id", "he", "fa", "th", "ms", "tl", "ca"];
-/// Indian languages where Omnilingual 1B scored best (Hindi has dedicated picks).
-const INDIAN_NOT_HI: &[&str] = &["bn", "ta", "te", "kn", "ml", "mr", "gu", "pa", "ur", "or", "as", "ne"];
+const TURBO_PICKS: &[&str] = &["tr", "ms", "tl", "ca"];
+/// Indian languages where Omnilingual 1B is the pick.
+const OMNILINGUAL_PICKS: &[&str] = &["ta", "kn", "ml", "ne"];
 
 /// Scripts Whisper spells with many tokens per second of speech; see `transcribe_blocking`.
 const TOKEN_HEAVY: &[&str] = &["hi", "bn", "ta", "te", "kn", "ml", "mr", "gu", "pa", "ur", "ne", "as", "or", "sa", "si", "my", "km", "lo", "th", "am", "ka", "hy", "bo"];
@@ -87,7 +93,19 @@ const TOKEN_HEAVY: &[&str] = &["hi", "bn", "ta", "te", "kn", "ml", "mr", "gu", "
 /// Our int8 ONNX export of Trelis/tara, pinned to the uploaded revision.
 const TARA_HOST: &str = "https://huggingface.co/mtr1920/sherpa-onnx-whisper-tara-int8/resolve/fac80907a471779e9012c121df5a2464635f0da8";
 
+/// TinyASR's models at the revision that put them under Apache-2.0; they were GPL-3.0 before.
+const TINYASR_HOST: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models";
+/// TinyLID, which tells a TinyASR model's languages apart, with its SHA-256.
+const TINYLID: (&str, &str) = ("tinylid.bin.gz", "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876");
+
 const RELEASES: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
+
+const TINYASR: &str = "Telegram's 2026 model: small, very fast and light on memory, with punctuation.";
+
+#[allow(clippy::too_many_arguments)]
+const fn tiny(id: &'static str, name: &'static str, file: &'static str, size_mb: u32, languages: &'static str, langs: &'static [&'static str], recommended: &'static [&'static str], sha256: &'static str) -> ModelInfo {
+    ModelInfo { id, name, archive: id, size_mb, languages, description: TINYASR, langs, recommended, host: Some(TINYASR_HOST), family: Family::TinyAsr(file), sha256 }
+}
 
 /// Only models whose licences allow commercial use: Moonshine's non-English models and some
 /// NVIDIA ones (e.g. Portuguese FastConformer) are non-commercial and must not be added.
@@ -103,7 +121,7 @@ pub const MODELS: &[ModelInfo] = &[
     ModelInfo { id: "cohere-transcribe", name: "Cohere Transcribe 2B", archive: "sherpa-onnx-cohere-transcribe-14-lang-int8-2026-04-01", size_mb: 1699, languages: "14 languages", description: "Very accurate. Large and slow on CPU; set your spoken language (English otherwise).", langs: COHERE, recommended: NONE, host: None, family: Family::Cohere, sha256: "bd582588d50685a795dcd2807ab77e11361b8312d96c53884682def45ab4206d" },
     // European
     ModelInfo { id: "parakeet-v3", name: "Parakeet TDT 0.6B v3", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", size_mb: 488, languages: "25 European languages", description: "Multilingual European model with automatic language detection.", langs: EUROPEAN, recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1" },
-    ModelInfo { id: "parakeet-ultra", name: "Parakeet Ultra 0.6B", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8", size_mb: 487, languages: "25 European languages", description: "Moondream's retrained Parakeet v3 (2026): more accurate than v3 in every language tested.", langs: EUROPEAN, recommended: EUROPEAN_NOT_EN_RU, host: None, family: Family::NemoTransducer, sha256: "d216b71d7f628b3f2f2a20ee7ead39ff0b075984959eb4bf6ddf8dc8da737c09" },
+    ModelInfo { id: "parakeet-ultra", name: "Parakeet Ultra 0.6B", archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8", size_mb: 487, languages: "25 European languages", description: "Moondream's retrained Parakeet v3 (2026): more accurate than v3 in every language tested.", langs: EUROPEAN, recommended: ULTRA_PICKS, host: None, family: Family::NemoTransducer, sha256: "d216b71d7f628b3f2f2a20ee7ead39ff0b075984959eb4bf6ddf8dc8da737c09" },
     ModelInfo { id: "fastconformer-de", name: "FastConformer German", archive: "sherpa-onnx-nemo-transducer-stt_de_fastconformer_hybrid_large_pc-int8", size_mb: 108, languages: "German", description: "Small dedicated German model with punctuation.", langs: &["de"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "73b3cce9f94a19fc04bc54b55abd576b622e3925a84ddd554a95e5984bc11677" },
     ModelInfo { id: "fastconformer-es", name: "FastConformer Spanish", archive: "sherpa-onnx-nemo-fast-conformer-transducer-es-1424-int8", size_mb: 107, languages: "Spanish", description: "Small dedicated Spanish model.", langs: &["es"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "d6d29ffd560c366da1b177b71e79d8733a9a9910dd1ace282d9bfae94e056210" },
     ModelInfo { id: "gigaam-v3-ru", name: "GigaAM v3", archive: "sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16", size_mb: 170, languages: "Russian", description: "Sber's Russian model with punctuation; preferred over Whisper Large v3 in blind tests.", langs: &["ru"], recommended: NONE, host: None, family: Family::NemoTransducer, sha256: "f9620a0099019c6afcee26525ef9ed3297fa50dd5691c1902af0c948fc1a470b" },
@@ -116,14 +134,52 @@ pub const MODELS: &[ModelInfo] = &[
     ModelInfo { id: "whisper-large-v3", name: "Whisper Large v3", archive: "sherpa-onnx-whisper-large-v3", size_mb: 1068, languages: "99 languages", description: "The most accurate Whisper, and the slowest: best on a fast desktop CPU.", langs: WHISPER, recommended: NONE, host: None, family: Family::Whisper("large-v3"), sha256: "2d0e134b3b5fc4a0533baf24a0c9d473b629aa47f030af0a165a05f461df7a03" },
     ModelInfo { id: "qwen3-asr", name: "Qwen3-ASR 0.6B", archive: "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", size_mb: 878, languages: "30 languages", description: "Alibaba's 2026 model: detects the language and adds punctuation. Slower on CPU.", langs: QWEN3, recommended: &["zh"], host: None, family: Family::Qwen3, sha256: "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96" },
     ModelInfo { id: "omnilingual-300m", name: "Omnilingual ASR 300M", archive: "sherpa-onnx-omnilingual-asr-1600-languages-300M-ctc-v2-int8-2026-02-05", size_mb: 292, languages: "1,600+ languages", description: "Meta's model for over 1,600 languages, including Indian and African languages most models miss.", langs: OMNILINGUAL, recommended: NONE, host: None, family: Family::Omnilingual, sha256: "951b32409aade32bd525310bb39e9666773ba3fc611a39e817f620936d76c631" },
-    ModelInfo { id: "omnilingual-1b", name: "Omnilingual ASR 1B", archive: "sherpa-onnx-omnilingual-asr-1600-languages-1B-ctc-v2-int8-2026-02-05", size_mb: 787, languages: "1,600+ languages", description: "The larger, more accurate Omnilingual: about 1% character errors on Tamil, Telugu and Kannada in our tests.", langs: OMNILINGUAL, recommended: INDIAN_NOT_HI, host: None, family: Family::Omnilingual, sha256: "f4deae6e6cbf4ca785b89eaa3836156581208bf977ea2e6d7ae84d7efcfc3a40" },
+    ModelInfo { id: "omnilingual-1b", name: "Omnilingual ASR 1B", archive: "sherpa-onnx-omnilingual-asr-1600-languages-1B-ctc-v2-int8-2026-02-05", size_mb: 787, languages: "1,600+ languages", description: "The larger, more accurate Omnilingual: about 1% character errors on Tamil, Telugu and Kannada in our tests.", langs: OMNILINGUAL, recommended: OMNILINGUAL_PICKS, host: None, family: Family::Omnilingual, sha256: "f4deae6e6cbf4ca785b89eaa3836156581208bf977ea2e6d7ae84d7efcfc3a40" },
     // Asian languages
     ModelInfo { id: "tara", name: "Tara by Trelis", archive: "sherpa-onnx-whisper-tara-int8", size_mb: 1043, languages: "Hindi, English", description: "Trelis Research's 2026 Hindi model built on Whisper Large v3: state of the art on Hindi benchmarks and strong on English. Hinglish comes out in Devanagari. Slow on CPU.", langs: &["hi", "en"], recommended: &["hi"], host: Some(TARA_HOST), family: Family::Whisper("tara"), sha256: "222520da0687a5847ff5157cf7cc7a9d218efdf44b3119e4c22732b6833f6efb" },
     ModelInfo { id: "dolphin-small", name: "Dolphin Small", archive: "sherpa-onnx-dolphin-small-ctc-multi-lang-int8-2025-04-02", size_mb: 191, languages: "40 Asian languages", description: "Built for Asian languages: Hindi, Bengali, Tamil, Telugu, Marathi, Urdu, Thai and more. No English.", langs: DOLPHIN, recommended: NONE, host: None, family: Family::Dolphin, sha256: "7346b00ffe42396fff5c96d11892f0d4d72ac11418d47c5a8ada2b0f6ac8d27b" },
     ModelInfo { id: "dolphin-base", name: "Dolphin Base", archive: "sherpa-onnx-dolphin-base-ctc-multi-lang-int8-2025-04-02", size_mb: 80, languages: "40 Asian languages", description: "Smaller, faster Dolphin.", langs: DOLPHIN, recommended: NONE, host: None, family: Family::Dolphin, sha256: "6f23da2303c3c2e5fa6445c450fa2a7133cd57e3da070ae5f97ab9e0dfbb4a54" },
     ModelInfo { id: "sense-voice", name: "SenseVoice Small", archive: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17", size_mb: 163, languages: "Chinese, English, Japanese, Korean, Cantonese", description: "Very fast multilingual model for East Asian languages.", langs: EAST_ASIAN, recommended: &["yue"], host: None, family: Family::SenseVoice, sha256: "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e" },
     ModelInfo { id: "parakeet-ja", name: "Parakeet TDT-CTC 0.6B Japanese", archive: "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8", size_mb: 489, languages: "Japanese", description: "NVIDIA's dedicated Japanese model with punctuation.", langs: &["ja"], recommended: &["ja"], host: None, family: Family::NemoCtc, sha256: "4b0a800ef29f4f4c8667339bf6f60d5bfdc2852ddc9dc5741aea65b6f8d1306b" },
-    ModelInfo { id: "zipformer-vi", name: "Zipformer Vietnamese", archive: "sherpa-onnx-zipformer-vi-int8-2025-04-20", size_mb: 60, languages: "Vietnamese", description: "Small dedicated Vietnamese model trained on 70,000 hours.", langs: &["vi"], recommended: &["vi"], host: None, family: Family::Zipformer("epoch-12-avg-8"), sha256: "48d0fdc9b3515eb9b00c4dfec2883207ee5ebe5c95b1959e7afce87fc3391938" },
+    ModelInfo { id: "zipformer-vi", name: "Zipformer Vietnamese", archive: "sherpa-onnx-zipformer-vi-int8-2025-04-20", size_mb: 60, languages: "Vietnamese", description: "Small dedicated Vietnamese model trained on 70,000 hours. Writes capitals only, without punctuation.", langs: &["vi"], recommended: NONE, host: None, family: Family::Zipformer("epoch-12-avg-8"), sha256: "48d0fdc9b3515eb9b00c4dfec2883207ee5ebe5c95b1959e7afce87fc3391938" },
+    // TinyASR (`tiny`): 37 of its 38 models; en-fa made twice the word errors of fa in Persian. Picks: docs/TESTING.md.
+    tiny("tinyasr-en-ru-uk", "TinyASR English, Russian, Ukrainian", "en-ru-uk.tzf.gz", 38, "3 languages", &["en", "ru", "uk"], NONE, "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"),
+    tiny("tinyasr-en-es-it-pt", "TinyASR English, Spanish, Italian, Portuguese", "en-es-it-pt.tzf.gz", 37, "4 languages", &["en", "es", "it", "pt"], NONE, "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"),
+    tiny("tinyasr-fr-de", "TinyASR French, German", "fr-de.tzf.gz", 37, "2 languages", &["fr", "de"], NONE, "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226"),
+    tiny("tinyasr-pl-cs-sk", "TinyASR Polish, Czech, Slovak", "pl-cs-sk.tzf.gz", 36, "3 languages", &["pl", "cs", "sk"], &["sk"], "66ecf9a7b787e9dc77e8b1eb56357e38f309101ea8c531825b34961f8da891fd"),
+    tiny("tinyasr-nl-sv-no-da-is-af", "TinyASR Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans", "nl-sv-no-da-is-af.tzf.gz", 43, "6 languages", &["nl", "sv", "no", "da", "is", "af"], &["is", "af"], "f3953e13b986071c11fc333ae6d9ca973fc0a67e9364fb5203e4ac7082e8d234"),
+    tiny("tinyasr-bg-sr-hr-bs-sl-mk", "TinyASR Bulgarian, Serbian, Croatian, Bosnian, Slovenian, Macedonian", "bg-sr-hr-bs-sl-mk.tzf.gz", 41, "6 languages", &["bg", "sr", "hr", "bs", "sl", "mk"], &["bg", "sr", "bs", "sl", "mk"], "5a0818f88129b4ca15a6e5684901329a056661d9b8b8025d69ac8bb242d9d189"),
+    tiny("tinyasr-hu-fi-et", "TinyASR Hungarian, Finnish, Estonian", "hu-fi-et.tzf.gz", 42, "3 languages", &["hu", "fi", "et"], &["hu"], "1a9748a89206e1dd0d34111d36e9c26e6ce81118da9258287601adcaaebca353"),
+    tiny("tinyasr-lt-lv", "TinyASR Lithuanian, Latvian", "lt-lv.tzf.gz", 41, "2 languages", &["lt", "lv"], &["lt", "lv"], "908d833e27a77289c20ff114b9567e45836d33eb7b79af037df649906b7d6991"),
+    tiny("tinyasr-ro-sq", "TinyASR Romanian, Albanian", "ro-sq.tzf.gz", 41, "2 languages", &["ro", "sq"], NONE, "3ded1e7a2330cf38ebabbf1521d90f91ab6f3c32fbf01be009910fc190546d91"),
+    tiny("tinyasr-el", "TinyASR Greek", "el.tzf.gz", 36, "Greek", &["el"], &["el"], "d3f8672c1908d2bcc34c92ee33b32ea89deea0c0e94559b923d5b4a7f3cc2361"),
+    tiny("tinyasr-be", "TinyASR Belarusian", "be.tzf.gz", 37, "Belarusian", &["be"], &["be"], "550c75a2e67f7d9a8f9a294a30d174ea3d4e6823035ce7905581f034c406f744"),
+    tiny("tinyasr-tr-az", "TinyASR Turkish, Azerbaijani", "tr-az.tzf.gz", 36, "2 languages", &["tr", "az"], &["az"], "8c24de3262e4615cb0734a32be7ebf9e48eaddf60d9a9bfd4f95d16bb0691a78"),
+    tiny("tinyasr-ar", "TinyASR Arabic", "ar.tzf.gz", 32, "Arabic", &["ar"], &["ar"], "ab77dcb6a17fd2b4b0d0ecf1534f6b1147ab28dbabcd6e5a4c4340bdd5eeb4e3"),
+    tiny("tinyasr-he", "TinyASR Hebrew", "he.tzf.gz", 38, "Hebrew", &["he"], &["he"], "dcda824d137c690816796803af6dfccaab82beb3a1d9387e446803b12aa2d365"),
+    tiny("tinyasr-fa", "TinyASR Persian", "fa.tzf.gz", 36, "Persian", &["fa"], &["fa"], "88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f"),
+    tiny("tinyasr-ku", "TinyASR Kurdish", "ku.tzf.gz", 41, "Kurdish", &["ku"], NONE, "142e1985f19571e75761fecd7d40d27d67f6c21090e4245cdebbb28205b08ae8"),
+    tiny("tinyasr-ka-hy", "TinyASR Georgian, Armenian", "ka-hy.tzf.gz", 41, "2 languages", &["ka", "hy"], &["ka", "hy"], "28977ea8f4dae34968e1bc8f717dc8c34773fdbad97e5991c4fa369e22e5d73b"),
+    tiny("tinyasr-kk-ky", "TinyASR Kazakh, Kyrgyz", "kk-ky.tzf.gz", 42, "2 languages", &["kk", "ky"], &["kk", "ky"], "9af0bc3bb49824d7c5e02a9f81118b19d5d8984af75479a8ab18e8e0ccc7bd12"),
+    tiny("tinyasr-uz", "TinyASR Uzbek", "uz.tzf.gz", 35, "Uzbek", &["uz"], &["uz"], "28593eb4d94907077162a508c3953913e25ee1ae7e1c49888812e86e4a955546"),
+    tiny("tinyasr-tg", "TinyASR Tajik", "tg.tzf.gz", 37, "Tajik", &["tg"], &["tg"], "362f72d70df36b7c7dfeb78b440165d2c3035468dcb39eed0997aa371ebe2f69"),
+    tiny("tinyasr-tk", "TinyASR Turkmen", "tk.tzf.gz", 37, "Turkmen", &["tk"], NONE, "17c8a03f92f6a80f3d20536fea81b685b8fe801f7b2226c767cf0f27fb27c967"),
+    tiny("tinyasr-tt-ba", "TinyASR Tatar, Bashkir", "tt-ba.tzf.gz", 42, "2 languages", &["tt", "ba"], NONE, "3417ec872ce7cd9fff0935534a01d788d05b66d5c3e1b6c84f2b46d020442052"),
+    tiny("tinyasr-mn", "TinyASR Mongolian", "mn.tzf.gz", 37, "Mongolian", &["mn"], &["mn"], "4ad0c074a4996f2e7de27a96504b5967fb53dc218b1c701c7c7b34d87f50f295"),
+    tiny("tinyasr-hi-mr-ur", "TinyASR Hindi, Marathi, Urdu", "hi-mr-ur.tzf.gz", 36, "3 languages", &["hi", "mr", "ur"], &["mr", "ur"], "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed"),
+    tiny("tinyasr-bn", "TinyASR Bengali", "bn.tzf.gz", 36, "Bengali", &["bn"], &["bn"], "acf676cdf33b97072f83224a5af7af105f1a4d86d7e448b6a4afc5d387cba791"),
+    tiny("tinyasr-gu-bn-pa-si-or-as", "TinyASR Gujarati, Bengali, Punjabi, Sinhala, Odia, Assamese", "gu-bn-pa-si-or-as.tzf.gz", 43, "6 languages", &["gu", "bn", "pa", "si", "or", "as"], &["gu", "pa", "or", "as"], "5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d"),
+    tiny("tinyasr-ta-te-kn-ml", "TinyASR Tamil, Telugu, Kannada, Malayalam", "ta-te-kn-ml.tzf.gz", 43, "4 languages", &["ta", "te", "kn", "ml"], &["te"], "650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853"),
+    tiny("tinyasr-zh", "TinyASR Chinese", "zh.tzf.gz", 38, "Chinese", &["zh"], NONE, "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59"),
+    tiny("tinyasr-yue", "TinyASR Cantonese", "yue.tzf.gz", 40, "Cantonese", &["yue"], NONE, "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e"),
+    tiny("tinyasr-ja", "TinyASR Japanese", "ja.tzf.gz", 39, "Japanese", &["ja"], NONE, "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7"),
+    tiny("tinyasr-ko", "TinyASR Korean", "ko.tzf.gz", 38, "Korean", &["ko"], &["ko"], "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0"),
+    tiny("tinyasr-vi", "TinyASR Vietnamese", "vi.tzf.gz", 37, "Vietnamese", &["vi"], &["vi"], "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe"),
+    tiny("tinyasr-th-lo", "TinyASR Thai, Lao", "th-lo.tzf.gz", 41, "2 languages", &["th", "lo"], &["th", "lo"], "0293cfe94a3a344c308365e348570427d6436f7bcc737da961d69eedc4c2b7d8"),
+    tiny("tinyasr-id-ms", "TinyASR Indonesian, Malay", "id-ms.tzf.gz", 36, "2 languages", &["id", "ms"], &["id"], "5f4dc3a9a59b4ffbac3dfcef3cbd487c1859cb3967f38c1400e7a85230ae7eac"),
+    tiny("tinyasr-en-km", "TinyASR Khmer, English", "en-km.tzf.gz", 35, "2 languages", &["km", "en"], &["km"], "3c967ecf85208ef859f8610084df306b844f01a82f072aeda1413f960774d590"),
+    tiny("tinyasr-my", "TinyASR Burmese", "my.tzf.gz", 36, "Burmese", &["my"], &["my"], "d0deec7b8c745e5f66424c3b98e745d300b0c5f881372a040216dfcbdffda7ce"),
+    tiny("tinyasr-am", "TinyASR Amharic", "am.tzf.gz", 37, "Amharic", &["am"], &["am"], "51a75b6df8bdc1b1d220015c5a9849499dfe63b8e1c59b7e9d4fa5777f6bb827"),
 ];
 
 pub fn info(id: &str) -> Option<&'static ModelInfo> {
@@ -136,10 +192,15 @@ fn fixed_window(id: &str) -> bool {
     info(id).is_some_and(|m| matches!(m.family, Family::Whisper(_)))
 }
 
-/// NVIDIA transducers give a timestamp per token and words that start with a space, and take
-/// hotwords (with beam search).
+/// NVIDIA transducers and TinyASR give a timestamp per token and words that start with a space,
+/// and take hotwords (with beam search).
 fn has_words(m: &ModelInfo) -> bool {
-    matches!(m.family, Family::NemoTransducer)
+    matches!(m.family, Family::NemoTransducer | Family::TinyAsr(_))
+}
+
+/// TinyASR needs TinyLID when it has several languages, or variants of one that sound different.
+fn needs_lid(m: &ModelInfo) -> bool {
+    matches!(m.family, Family::TinyAsr(_)) && (m.langs.len() > 1 || m.langs == ["ku"])
 }
 
 /// How a dictation with this model is cut into pieces (see `live`).
@@ -155,6 +216,9 @@ pub fn plan(id: &str, language: Option<&str>) -> super::live::Plan {
         RATE * 20
     } else if moonshine {
         RATE * 8
+    } else if language.is_none() && info(id).is_some_and(needs_lid) {
+        // The first piece must be long enough to tell its language.
+        tiny::SURE_AFTER
     } else {
         super::live::MIN_COMMIT
     };
@@ -177,12 +241,13 @@ fn token_heavy(m: &ModelInfo, language: &str) -> bool {
 }
 
 /// The longest audio, in seconds, a model gets in one pass. Whisper and the LLM-style decoders
-/// see about 30 s, Omnilingual rejects clips over 40 s, Parakeet degrades past 20 s, and Whisper
+/// see about 30 s, Omnilingual rejects clips over 40 s, Parakeet degrades past 20 s, TinyASR's own
+/// engine never gives it more than 20 s, and Whisper
 /// writing a token-heavy script must stay short enough for its padded token budget.
 fn max_segment_secs(id: &str, language: Option<&str>) -> usize {
     match info(id) {
         Some(m) if matches!(m.family, Family::Whisper(_)) && token_heavy(m, language.unwrap_or("")) => 10,
-        Some(m) if matches!(m.family, Family::NemoTransducer) => 20,
+        Some(m) if matches!(m.family, Family::NemoTransducer | Family::TinyAsr(_)) => 20,
         _ => 30,
     }
 }
@@ -274,6 +339,9 @@ pub async fn download(models_dir: &Path, id: &str, allow_unverified: bool, progr
         Some(host) => ("huggingface", host),
         None => ("github", RELEASES),
     };
+    if let Family::TinyAsr(file) = m.family {
+        return download_tiny(models_dir, m, &format!("{base}/{file}"), &format!("{base}/{}", TINYLID.0), allow_unverified, progress).await;
+    }
     let url = format!("{base}/{}.tar.bz2", m.archive);
     let tmp = models_dir.join(format!("{}.tar.bz2.part", m.archive));
     let cancelled = || downloading().get(m.id) == Some(&true);
@@ -284,11 +352,62 @@ pub async fn download(models_dir: &Path, id: &str, allow_unverified: bool, progr
     }
     let dest = models_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let installed = check_digest(&tmp, m, allow_unverified).and_then(|()| install(&tmp, &dest, m.archive, unpacked_limit(m)));
+        let installed = check_digest(&tmp, m, m.sha256, allow_unverified).and_then(|()| install(&tmp, &dest, m.archive, unpacked_limit(m)));
         let _ = std::fs::remove_file(&tmp);
         installed
     })
     .await??;
+    Ok(())
+}
+
+/// A TinyASR model is one gzipped file, with TinyLID next to it where the language must be told apart.
+async fn download_tiny(models_dir: &Path, m: &'static ModelInfo, model_url: &str, lid_url: &str, allow_unverified: bool, progress: impl Fn(u64, u64)) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cancelled = || downloading().get(m.id) == Some(&true);
+    let mut files = vec![(model_url, tiny::MODEL_FILE, m.sha256)];
+    if needs_lid(m) {
+        files.push((lid_url, tiny::LID_FILE, TINYLID.1));
+    }
+    let parts: Vec<(PathBuf, &str, &str)> = files.iter().map(|(_, name, sha)| (models_dir.join(format!("{}.{name}.gz.part", m.archive)), *name, *sha)).collect();
+    let fetched = async {
+        let before = std::sync::atomic::AtomicU64::new(0);
+        for ((url, ..), (tmp, ..)) in files.iter().zip(&parts) {
+            let base = before.load(Relaxed);
+            // The model comes first and is nearly all of it: count the rest from the listed size.
+            fetch("huggingface", url, tmp, m.size_mb, cancelled, |done, _| {
+                before.store(base + done, Relaxed);
+                progress(base + done, (m.size_mb as u64 * 1_000_000).max(base + done));
+            })
+            .await?;
+        }
+        if cancelled() { Err(Cancelled.into()) } else { Ok(()) }
+    }
+    .await;
+    let dest = models_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let installed = fetched.and_then(|()| {
+            for (part, _, sha) in &parts {
+                check_digest(part, m, sha, allow_unverified)?;
+            }
+            install_with(&dest, m.archive, |folder| {
+                std::fs::create_dir(folder)?;
+                parts.iter().try_for_each(|(part, name, _)| gunzip(part, &folder.join(name), unpacked_limit(m)))
+            })
+        });
+        for (part, ..) in &parts {
+            let _ = std::fs::remove_file(part);
+        }
+        installed
+    })
+    .await?
+}
+
+/// Unpacks a `.gz` of one file, of at most `limit` bytes.
+fn gunzip(archive: &Path, dest: &Path, limit: u64) -> Result<()> {
+    use std::io::Read;
+    let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(std::fs::File::open(archive)?));
+    let written = std::io::copy(&mut gz.take(limit + 1), &mut std::fs::File::create(dest)?).context("unpacking model")?;
+    anyhow::ensure!(written <= limit, "the archive is larger than a model can be");
     Ok(())
 }
 
@@ -304,8 +423,8 @@ impl std::fmt::Display for Changed {
 
 impl std::error::Error for Changed {}
 
-fn check_digest(archive: &Path, m: &ModelInfo, allow_unverified: bool) -> Result<()> {
-    if crate::polish::sha256_hex(archive)? == m.sha256 {
+fn check_digest(archive: &Path, m: &ModelInfo, sha256: &str, allow_unverified: bool) -> Result<()> {
+    if crate::polish::sha256_hex(archive)? == sha256 {
         return Ok(());
     }
     anyhow::ensure!(allow_unverified, Changed(m.name));
@@ -319,7 +438,7 @@ pub fn clean_staging(models_dir: &Path) {
     let busy: Vec<&str> = downloading().keys().filter_map(|id| info(id)).map(|m| m.archive).collect();
     for entry in std::fs::read_dir(models_dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_prefix(".unpack-").or_else(|| name.strip_suffix(".tar.bz2.part")) else { continue };
+        let Some(stem) = name.strip_prefix(".unpack-").or_else(|| name.strip_suffix(".tar.bz2.part")).or_else(|| name.strip_suffix(".gz.part")) else { continue };
         if busy.iter().any(|a| stem.starts_with(a)) {
             continue;
         }
@@ -334,10 +453,19 @@ fn unpacked_limit(m: &ModelInfo) -> u64 {
     m.size_mb as u64 * 4_000_000
 }
 
-/// Unpacks `archive` into a fresh folder in `models_dir` and moves only its `name` folder into
-/// place, marked complete. Nothing else in `models_dir` (other models, the polish model) can be
-/// touched, and on any failure nothing is left behind.
+/// Installs the `name` folder of `archive` (see `install_with`).
 fn install(archive: &Path, models_dir: &Path, name: &str, limit: u64) -> Result<()> {
+    install_with(models_dir, name, |folder| {
+        unpack(archive, folder.parent().expect("inside staging"), name, limit).context("unpacking model")?;
+        anyhow::ensure!(std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()), "the download doesn't contain the model folder {name}");
+        Ok(())
+    })
+}
+
+/// Has `fill` make the `name` folder inside a fresh folder in `models_dir`, and moves only that
+/// into place, marked complete. Nothing else in `models_dir` (other models, the polish model) can
+/// be touched, and on any failure nothing is left behind.
+fn install_with(models_dir: &Path, name: &str, fill: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     // One install per model at a time (`DOWNLOADING`), so any folder of this model's is left from a killed one.
     let prefix = format!(".unpack-{name}-");
     for entry in std::fs::read_dir(models_dir)?.flatten() {
@@ -348,9 +476,8 @@ fn install(archive: &Path, models_dir: &Path, name: &str, limit: u64) -> Result<
     let staging = models_dir.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&staging)?;
     let result = (|| -> Result<()> {
-        unpack(archive, &staging, name, limit).context("unpacking model")?;
         let unpacked = staging.join(name);
-        anyhow::ensure!(std::fs::symlink_metadata(&unpacked).is_ok_and(|m| m.is_dir()), "the download doesn't contain the model folder {name}");
+        fill(&unpacked)?;
         std::fs::write(unpacked.join(".complete"), b"")?;
         let dest = models_dir.join(name);
         if dest.exists() {
@@ -475,7 +602,12 @@ pub fn delete(models_dir: &Path, id: &str) -> Result<()> {
 }
 
 /// One loaded model at a time: (model id, language it was loaded for, recognizer).
-static LOADED: Mutex<Option<(String, String, sherpa_onnx::OfflineRecognizer)>> = Mutex::new(None);
+enum Engine {
+    Sherpa(sherpa_onnx::OfflineRecognizer),
+    Tiny(Box<Tiny>),
+}
+
+static LOADED: Mutex<Option<(String, String, Engine)>> = Mutex::new(None);
 
 pub fn unload() {
     *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -600,6 +732,7 @@ fn config(dir: &Path, m: &ModelInfo, language: &str) -> Result<sherpa_onnx::Offl
             };
             model.tokens = p("tokens.txt");
         }
+        Family::TinyAsr(_) => return Err(anyhow!("{} doesn't run on sherpa-onnx", m.name)),
     }
     if let Some(missing) = files.iter().find(|f| !f.exists()) {
         return Err(anyhow!("{} is incomplete: {} is missing. Delete it and download it again.", m.name, missing.display()));
@@ -610,17 +743,17 @@ fn config(dir: &Path, m: &ModelInfo, language: &str) -> Result<sherpa_onnx::Offl
         model_config: model,
         decoding_method: Some(if beam { "modified_beam_search" } else { "greedy_search" }.into()),
         max_active_paths: 4,
-        hotwords_score: hotwords_score(),
+        hotwords_score: hotwords_score(m),
         ..Default::default()
     })
 }
 
-fn hotwords_score() -> f32 {
+fn hotwords_score(m: &ModelInfo) -> f32 {
     #[cfg(test)]
     if let Some(score) = std::env::var("OPSTRELLIS_HOTWORDS_SCORE").ok().and_then(|s| s.parse().ok()) {
         return score;
     }
-    HOTWORDS_SCORE
+    if matches!(m.family, Family::TinyAsr(_)) { tiny::HOTWORDS_SCORE } else { HOTWORDS_SCORE }
 }
 
 /// How strongly hotwords are preferred, per token. Stronger made Parakeet repeat a hotword
@@ -641,33 +774,34 @@ fn bpe_vocab(dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The vocabulary entries a transducer can be biased toward: words and names as they are spoken
-/// and written alike. Code identifiers (`getUserById`, `snake_case`), paths and flags are left to
-/// the text rules, which map their spoken words.
-pub fn hotwords_for(models_dir: &Path, id: &str, vocabulary: &[String]) -> String {
-    info(id).map(|m| hotwords(&model_dir(models_dir, m), m, vocabulary)).unwrap_or_default()
-}
-
-/// sherpa-onnx drops every hotword of a stream when one has a character no token spells
-/// (`C#`, an accented name), so those are left out.
+/// The vocabulary entries a transducer can be biased toward, one per line: words and names as they
+/// are spoken and written alike. Code identifiers (`getUserById`, `snake_case`), paths and flags
+/// are left to the text rules, which map their spoken words. sherpa-onnx drops every hotword of a
+/// stream when one has a character no token spells (`C#`, an accented name), so those are left
+/// out; TinyASR skips just the ones it can't spell.
 fn hotwords(dir: &Path, m: &ModelInfo, vocabulary: &[String]) -> String {
     const MAX: usize = 200;
-    if !has_words(m) || bpe_vocab(dir).is_err() {
+    let tiny = matches!(m.family, Family::TinyAsr(_));
+    if !has_words(m) || (!tiny && bpe_vocab(dir).is_err()) {
         return String::new();
     }
-    let tokens = std::fs::read_to_string(dir.join("tokens.txt")).unwrap_or_default();
+    let tokens = if tiny { String::new() } else { std::fs::read_to_string(dir.join("tokens.txt")).unwrap_or_default() };
     let spelled: std::collections::HashSet<char> = tokens.lines().filter_map(|l| l.rsplit_once(' ')).flat_map(|(piece, _)| piece.chars()).collect();
     let word = |w: &str| {
         let first = w.chars().next().is_some_and(char::is_alphanumeric);
         let camel = w.starts_with(char::is_lowercase) && w.chars().any(char::is_uppercase);
         first && !camel && w.chars().any(char::is_alphabetic) && w.chars().all(|c| c.is_alphanumeric() || ".'+#&-".contains(c))
     };
-    let speakable = |t: &&str| t.len() <= 40 && (1..=4).contains(&t.split_whitespace().count()) && t.split_whitespace().all(word) && t.chars().all(|c| c == ' ' || spelled.contains(&c));
+    let speakable = |t: &&str| t.len() <= 40 && (1..=4).contains(&t.split_whitespace().count()) && t.split_whitespace().all(word) && t.chars().all(|c| tiny || c == ' ' || spelled.contains(&c));
     vocabulary.iter().map(|t| t.trim()).filter(speakable).take(MAX).collect::<Vec<_>>().join("\n")
 }
 
-fn load(dir: &Path, m: &ModelInfo, language: &str) -> Result<sherpa_onnx::OfflineRecognizer> {
-    sherpa_onnx::OfflineRecognizer::create(&config(dir, m, language)?).ok_or_else(|| anyhow!("could not load {}", m.name))
+fn load(dir: &Path, m: &ModelInfo, language: &str) -> Result<Engine> {
+    if matches!(m.family, Family::TinyAsr(_)) {
+        let tiny = Tiny::load(dir, threads().min(4) as usize).with_context(|| format!("could not load {}", m.name))?;
+        return Ok(Engine::Tiny(Box::new(tiny)));
+    }
+    sherpa_onnx::OfflineRecognizer::create(&config(dir, m, language)?).map(Engine::Sherpa).ok_or_else(|| anyhow!("could not load {}", m.name))
 }
 
 /// Models whose output depends on the language they were loaded for.
@@ -706,34 +840,54 @@ fn group_words(tokens: &[String], timestamps: &[f32]) -> Vec<Word> {
 /// where the model can be. Audio longer than the model takes in one pass is cut at pauses and
 /// transcribed piece by piece, with the same cuts as a live dictation.
 pub fn transcribe_blocking(models_dir: &Path, id: &str, language: Option<&str>, vocabulary: &[String], audio: &[i16]) -> Result<String> {
-    let m = info(id).ok_or_else(|| anyhow!("Unknown local model {id}"))?;
-    let hot = hotwords(&model_dir(models_dir, m), m, vocabulary);
+    let mut decoder = Decoder::new(models_dir, id, language, vocabulary);
     let mut live = super::live::Live::new(plan(id, language));
     live.push(audio);
-    live.finish(&mut |a: &[i16]| decode_blocking(models_dir, id, language, &hot, a))
+    live.finish(&mut |a: &[i16]| decoder.decode(a))
 }
 
-/// One pass over a clip the model can take whole (loads the model if needed). `hotwords`: one
-/// phrase per line, from `hotwords`.
-pub fn decode_blocking(models_dir: &Path, id: &str, language: Option<&str>, hotwords: &str, audio: &[i16]) -> Result<Decoded> {
-    let m = info(id).ok_or_else(|| anyhow!("Unknown local model {id}"))?;
-    if !is_installed(models_dir, m) {
-        return Err(anyhow!("Local model \"{}\" is not downloaded yet (Settings → Local models)", m.name));
+/// Decodes the pieces of one dictation or recording with a model.
+pub struct Decoder {
+    models_dir: PathBuf,
+    id: String,
+    language: Option<String>,
+    hotwords: String,
+    heard: tiny::Heard,
+}
+
+impl Decoder {
+    pub fn new(models_dir: &Path, id: &str, language: Option<&str>, vocabulary: &[String]) -> Self {
+        let hotwords = info(id).map(|m| hotwords(&model_dir(models_dir, m), m, vocabulary)).unwrap_or_default();
+        Self { models_dir: models_dir.to_path_buf(), id: id.to_string(), language: language.map(String::from), hotwords, heard: Default::default() }
     }
-    let lang = language.unwrap_or("").to_string();
-    let mut guard = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    let reload = match &*guard {
-        Some((loaded_id, loaded_lang, _)) => loaded_id != id || (language_bound(m) && *loaded_lang != lang),
-        None => true,
-    };
-    if reload {
-        *guard = None;
-        let started = std::time::Instant::now();
-        *guard = Some((id.to_string(), lang.clone(), load(&model_dir(models_dir, m), m, &lang)?));
-        log::info!("loaded local model {id} in {:?}", started.elapsed());
+
+    /// One pass over a clip the model can take whole (loads the model if needed).
+    pub fn decode(&mut self, audio: &[i16]) -> Result<Decoded> {
+        let m = info(&self.id).ok_or_else(|| anyhow!("Unknown local model {}", self.id))?;
+        if !is_installed(&self.models_dir, m) {
+            return Err(anyhow!("Local model \"{}\" is not downloaded yet (Settings → Local models)", m.name));
+        }
+        let lang = self.language.as_deref().unwrap_or("");
+        let mut guard = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        let reload = match &*guard {
+            Some((loaded_id, loaded_lang, _)) => *loaded_id != self.id || (language_bound(m) && loaded_lang != lang),
+            None => true,
+        };
+        if reload {
+            *guard = None;
+            let started = std::time::Instant::now();
+            *guard = Some((self.id.clone(), lang.to_string(), load(&model_dir(&self.models_dir, m), m, lang)?));
+            log::info!("loaded local model {} in {:?}", self.id, started.elapsed());
+        }
+        match &mut guard.as_mut().expect("loaded").2 {
+            Engine::Sherpa(recognizer) => Ok(decode(recognizer, m, lang, &self.hotwords, audio)),
+            Engine::Tiny(tiny) => {
+                let words = tiny.decode(m.langs, self.language.as_deref(), &mut self.heard, &self.hotwords, hotwords_score(m), audio)?;
+                let text: String = words.iter().map(|w| w.text.as_str()).collect();
+                Ok(Decoded { text: text.trim().to_string(), words: Some(words) })
+            }
+        }
     }
-    let recognizer = &guard.as_ref().expect("loaded").2;
-    Ok(decode(recognizer, m, &lang, hotwords, audio))
 }
 
 /// One pass of the recognizer over a clip the model can take whole.
@@ -777,7 +931,7 @@ pub async fn transcribe(models_dir: &Path, id: &str, req: &Request<'_>) -> Resul
 pub fn warm_up(models_dir: &Path, id: &str, language: Option<&str>) {
     if let Some(m) = info(id) {
         if is_installed(models_dir, m) {
-            let _ = decode_blocking(models_dir, id, language, "", &vec![0i16; SAMPLE_RATE as usize / 2]);
+            let _ = Decoder::new(models_dir, id, language, &[]).decode(&vec![0i16; SAMPLE_RATE as usize / 2]);
         }
     }
 }
@@ -907,14 +1061,43 @@ mod install_tests {
         let file = dir.join("a");
         std::fs::write(&file, b"abc").unwrap();
         let mut m = ModelInfo { sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", ..*info("parakeet-v2-en").unwrap() };
-        assert!(check_digest(&file, &m, false).is_ok());
+        assert!(check_digest(&file, &m, m.sha256, false).is_ok());
         m.sha256 = info("parakeet-v2-en").unwrap().sha256;
-        let e = check_digest(&file, &m, false).unwrap_err();
+        let e = check_digest(&file, &m, m.sha256, false).unwrap_err();
         assert!(e.downcast_ref::<Changed>().is_some() && e.to_string().contains("has changed on GitHub") && !e.to_string().contains("try again"), "{e}");
-        assert!(check_digest(&file, &m, true).is_ok(), "Download anyway");
+        assert!(check_digest(&file, &m, m.sha256, true).is_ok(), "Download anyway");
         for m in MODELS {
             assert!(m.sha256.len() == 64 && m.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", m.id);
         }
+    }
+
+    #[test]
+    fn a_gzipped_model_file_installs_whole_or_not_at_all() {
+        use std::io::Write;
+        let dir = temp("gunzip");
+        let part = dir.join("m.model.tzf.gz.part");
+        let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&part).unwrap(), Default::default());
+        gz.write_all(&[7u8; 5000]).unwrap();
+        gz.finish().unwrap();
+        let install = |limit| {
+            install_with(&dir, "m", |folder| {
+                std::fs::create_dir(folder)?;
+                gunzip(&part, &folder.join("model.tzf"), limit)
+            })
+        };
+        assert!(install(4999).is_err(), "larger than allowed");
+        assert!(!dir.join("m").exists());
+        install(5000).unwrap();
+        assert_eq!(std::fs::read(dir.join("m/model.tzf")).unwrap(), [7u8; 5000]);
+        assert!(dir.join("m/.complete").exists());
+        // Cut off: the old install stays.
+        let bytes = std::fs::read(&part).unwrap();
+        std::fs::write(&part, &bytes[..bytes.len() - 10]).unwrap();
+        assert!(install(5000).is_err());
+        assert!(dir.join("m/.complete").exists());
+        clean_staging(&dir);
+        assert_eq!(leftovers(&dir), ["m"]);
+        assert!(!part.exists(), "a partial download is removed too");
     }
 
     #[test]
@@ -964,17 +1147,47 @@ mod bench {
         prev[h.len()] as f64 / r.len().max(1) as f64
     }
 
+    /// The real model on the sample clips, when it is installed: the language it is told, one it
+    /// has to hear for itself, and one it doesn't have.
+    #[test]
+    fn tinyasr_transcribes_in_the_language_spoken() {
+        let (dir, id) = (test_models(), "tinyasr-en-ru-uk");
+        let clips = model_dir(&dir, info("moonshine-tiny-en").unwrap()).join("test_wavs");
+        if !is_installed(&dir, info(id).unwrap()) || !clips.exists() {
+            eprintln!("skipped: {id} and moonshine-tiny-en are not in {}", dir.display());
+            return;
+        }
+        for (clip, reference) in [("0.wav", "after early nightfall the yellow lamps would light up here and there the squalid quarter of the brothels"), ("8k.wav", "yet these thoughts affected hester prynne less with hope than apprehension")] {
+            let audio = crate::audio::read_wav(&clips.join(clip)).unwrap();
+            for language in [Some("en"), None, Some("fr")] {
+                let text = transcribe_blocking(&dir, id, language, &["Hester Prynne".into()], &audio).unwrap();
+                assert!(wer(reference, &text) < 0.2, "{clip} {language:?}: {text}");
+                assert!(text.ends_with('.') && text.starts_with(char::is_uppercase), "{text}");
+            }
+        }
+        let silence = Decoder::new(&dir, id, None, &[]).decode(&vec![0; SAMPLE_RATE as usize]).unwrap();
+        assert_eq!(silence.text, "");
+        assert!(transcribe_blocking(&dir, id, None, &[], &[]).unwrap().is_empty());
+    }
+
     /// The model picker filters by these codes and finds models by id.
     #[test]
     fn catalog_is_consistent() {
         let ids: std::collections::BTreeSet<_> = MODELS.iter().map(|m| m.id).collect();
         assert_eq!(ids.len(), MODELS.len(), "duplicate model id");
+        let mut picked = std::collections::BTreeMap::new();
         for m in MODELS {
             assert!(!m.langs.is_empty(), "{} has no languages", m.id);
             let unique: std::collections::BTreeSet<_> = m.langs.iter().collect();
             assert_eq!(unique.len(), m.langs.len(), "{} repeats a language", m.id);
             assert!(m.langs.iter().all(|l| (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_lowercase())), "{} has a bad language code", m.id);
+            if let Family::TinyAsr(file) = m.family {
+                assert_eq!(format!("{}.tzf.gz", m.id.trim_start_matches("tinyasr-")), file);
+            }
             assert!(m.recommended.iter().all(|l| m.langs.contains(l)), "{} is recommended for a language it doesn't support", m.id);
+            for l in m.recommended {
+                assert_eq!(picked.insert(l, m.id), None, "{l} has two picks");
+            }
         }
     }
 
@@ -997,6 +1210,7 @@ mod bench {
 
     /// Loads every downloaded model and transcribes its own sample clip, then scores every model on
     /// per-language clips (`<lang>.wav` or `<lang>-<n>.wav` with the reference text in the same name `.txt`) for the languages it claims.
+    /// OPSTRELLIS_COMPARE_AUTO=1: without telling the model the language ("Detect automatically").
     /// OPSTRELLIS_TEST_MODELS=<models> OPSTRELLIS_LANG_WAVS=<clips> cargo test --release compare_models -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1020,6 +1234,7 @@ mod bench {
         }
         let Ok(clips) = std::env::var("OPSTRELLIS_LANG_WAVS") else { return };
         let clips = PathBuf::from(clips);
+        let auto = std::env::var("OPSTRELLIS_COMPARE_AUTO").is_ok();
         let mut names: Vec<String> = std::fs::read_dir(&clips).unwrap().filter_map(|e| e.ok()?.path().file_stem()?.to_str().map(String::from)).collect();
         names.sort();
         names.dedup();
@@ -1034,7 +1249,7 @@ mod bench {
                 let (mut c, mut w, mut busy, mut secs, mut first) = (0.0, 0.0, 0.0, 0.0, None);
                 for (audio, reference) in &set {
                     let t = std::time::Instant::now();
-                    let text = transcribe_blocking(&dir, m.id, Some(&lang), &[], audio).unwrap_or_else(|e| format!("ERROR {e:#}"));
+                    let text = transcribe_blocking(&dir, m.id, (!auto).then_some(lang.as_str()), &[], audio).unwrap_or_else(|e| format!("ERROR {e:#}"));
                     busy += t.elapsed().as_secs_f64();
                     secs += audio.len() as f64 / SAMPLE_RATE as f64;
                     c += cer(reference, &text);
@@ -1064,6 +1279,32 @@ mod bench {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
+    /// Downloads models with the app's downloader, into an empty folder: every TinyASR model, or the given ones.
+    /// [OPSTRELLIS_DOWNLOAD=<id,id>] cargo test --release downloads_live -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn downloads_live() {
+        let dir = std::env::temp_dir().join(format!("opstrellis-download-{}", uuid::Uuid::new_v4()));
+        let only = std::env::var("OPSTRELLIS_DOWNLOAD").ok();
+        for m in MODELS.iter().filter(|m| only.as_deref().map_or(matches!(m.family, Family::TinyAsr(_)), |o| o.split(',').any(|id| id == m.id))) {
+            let last = std::sync::Mutex::new((0, 0));
+            download(&dir, m.id, false, |done, total| {
+                let mut last = last.lock().unwrap();
+                assert!(done >= last.0 && done <= total, "{}: {done} of {total} after {last:?}", m.id);
+                *last = (done, total);
+            })
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e:#}", m.id));
+            let (done, total) = *last.lock().unwrap();
+            assert!(is_installed(&dir, m) && done * 100 >= total * 95, "{}: ended at {done} of {total}", m.id);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left behind");
+            Decoder::new(&dir, m.id, None, &[]).decode(&vec![0; SAMPLE_RATE as usize]).unwrap();
+            println!("{}: {done} bytes", m.id);
+            delete(&dir, m.id).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn wer_metric() {
         assert_eq!(wer("the cat sat", "The cat, sat."), 0.0);
@@ -1085,7 +1326,7 @@ mod bench {
             .filter(|(f, _)| *f != "8k.wav")
             .map(|(f, t)| (clips_dir.join(f), t.to_string()))
             .collect();
-        let ids = ["moonshine-tiny-en", "moonshine-base-en", "parakeet-v2-en", "parakeet-unified-en", "parakeet-v3", "parakeet-ultra", "whisper-base", "sense-voice"];
+        let ids = ["moonshine-tiny-en", "tinyasr-en-ru-uk", "tinyasr-en-es-it-pt", "moonshine-base-en", "parakeet-v2-en", "parakeet-unified-en", "parakeet-v3", "parakeet-ultra", "whisper-base", "sense-voice"];
         println!("\n| model | WER | real-time factor | load |\n|---|---|---|---|");
         for id in ids {
             let m = info(id).unwrap();
@@ -1417,7 +1658,7 @@ mod bench {
         let id = std::env::var("OPSTRELLIS_BENCH_MODEL").unwrap_or_else(|_| "parakeet-unified-en".into());
         let previews_for = std::env::var("OPSTRELLIS_BENCH_PREVIEW").unwrap_or_default();
         let (rows, clips, _) = dev_clips();
-        let hot = hotwords_for(&models, &id, &bench_vocabulary(&rows));
+        let vocabulary = bench_vocabulary(&rows);
         let opts = rules();
         let gaps = [0.3, 0.8, 0.45, 1.2, 0.25];
         let mut voices: std::collections::BTreeMap<String, Vec<(PathBuf, usize)>> = Default::default();
@@ -1446,9 +1687,9 @@ mod bench {
         }
         assert!(!dictations.is_empty(), "no dictation starts with OPSTRELLIS_BENCH_PREFIX={prefix:?}");
         let audio_s: f64 = dictations.iter().map(|d| d.3.len() as f64 / RATE as f64).sum();
-        println!("\n{} dictations ({:.0} s of audio, {:.1} s each on average), model {id}, {} hotwords\n", dictations.len(), audio_s, audio_s / dictations.len() as f64, hot.lines().count());
+        println!("\n{} dictations ({:.0} s of audio, {:.1} s each on average), model {id}, {} hotwords\n", dictations.len(), audio_s, audio_s / dictations.len() as f64, Decoder::new(&models, &id, Some("en"), &vocabulary).hotwords.lines().count());
         println!("| loop | audio | WER raw | WER as written | WER after rules | terms after rules | preview words taken back | release → text (median / p95) | CPU while recording |\n|---|---|---|---|---|---|---|---|---|");
-        decode_blocking(&models, &id, Some("en"), "", &vec![0; 8000]).unwrap();
+        Decoder::new(&models, &id, Some("en"), &[]).decode(&vec![0; 8000]).unwrap();
         let variants: [(&str, fn(&[i16]) -> Vec<i16>); 3] = [("clean", |a| a.to_vec()), ("quiet", |a| a.iter().map(|s| s / 16).collect()), ("noisy", |a| with_noise(a, 10.0))];
         let only = |var: &str, all: &str| std::env::var(var).map_or(true, |v| v.split(',').any(|x| x == all));
         let detail = std::env::var("OPSTRELLIS_BENCH_DETAIL").is_ok();
@@ -1466,12 +1707,18 @@ mod bench {
                         _ => variant == "clean" && *voice == first,
                     };
                     let (text, previews, recording, release) = match strategy {
-                        "old" => old_dictation(&id, &audio, preview, &mut |a| decode_blocking(&models, &id, Some("en"), "", a).unwrap().text),
-                        "new" => new_dictation(&id, &audio, preview, &mut |a| decode_blocking(&models, &id, Some("en"), &hot, a)),
+                        "old" => {
+                            let mut d = Decoder::new(&models, &id, Some("en"), &[]);
+                            old_dictation(&id, &audio, preview, &mut |a| d.decode(a).unwrap().text)
+                        }
+                        "new" => {
+                            let mut d = Decoder::new(&models, &id, Some("en"), &vocabulary);
+                            new_dictation(&id, &audio, preview, &mut |a| d.decode(a))
+                        }
                         // One pass over the whole dictation on release: the most context, the longest wait.
                         _ => {
                             let t = std::time::Instant::now();
-                            let text = decode_blocking(&models, &id, Some("en"), &hot, &audio).unwrap().text;
+                            let text = Decoder::new(&models, &id, Some("en"), &vocabulary).decode(&audio).unwrap().text;
                             (text, Vec::new(), std::time::Duration::ZERO, t.elapsed())
                         }
                     };

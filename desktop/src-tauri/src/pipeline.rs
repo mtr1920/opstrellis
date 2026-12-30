@@ -61,7 +61,7 @@ pub struct Session {
     /// Set when recording ends; stops the local segments loop.
     done: Arc<std::sync::atomic::AtomicBool>,
     /// Local model at the chain head: phrases transcribed while recording (see `spawn_local_segments`).
-    segments: Option<std::thread::JoinHandle<Option<Live>>>,
+    segments: Option<std::thread::JoinHandle<Option<(Live, Decoder)>>>,
     /// The folder name of the workspace in use, shown in the pill.
     workspace: Option<String>,
     /// The agent's question this dictation answers (`ask.rs`).
@@ -69,6 +69,7 @@ pub struct Session {
 }
 
 use crate::stt::live::Live;
+use crate::stt::local::Decoder;
 
 
 /// A press shorter than this is a "tap": it switches to hands-free mode instead of push-to-talk.
@@ -601,13 +602,12 @@ impl App {
         buffer: Arc<std::sync::Mutex<Vec<i16>>>,
         done: Arc<std::sync::atomic::AtomicBool>,
         preview: bool,
-    ) -> std::thread::JoinHandle<Option<Live>> {
+    ) -> std::thread::JoinHandle<Option<(Live, Decoder)>> {
         let app = self.clone();
         std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
             let model = &p.entry.model;
-            let hotwords = crate::stt::local::hotwords_for(&p.models_dir, model, &vocabulary);
-            let mut decode = |a: &[i16]| crate::stt::local::decode_blocking(&p.models_dir, model, language.as_deref(), &hotwords, a);
+            let mut decoder = Decoder::new(&p.models_dir, model, language.as_deref(), &vocabulary);
             let mut live = Live::new(crate::stt::local::plan(model, language.as_deref()));
             while !done.load(Ordering::SeqCst) {
                 std::thread::park_timeout(crate::stt::live::TICK);
@@ -617,12 +617,12 @@ impl App {
                 }
                 let new = buffer.lock().unwrap_or_else(|e| e.into_inner()).get(live.len()..).map(<[i16]>::to_vec).unwrap_or_default();
                 live.push(&new);
-                let shown = live.tick(&mut decode, preview).ok()?;
+                let shown = live.tick(&mut |a: &[i16]| decoder.decode(a), preview).ok()?;
                 if let Some(shown) = shown.filter(|_| !done.load(Ordering::SeqCst)) {
                     let _ = app.handle.emit("partial-transcript", shown);
                 }
             }
-            Some(live)
+            Some((live, decoder))
         })
     }
 
@@ -681,7 +681,7 @@ impl App {
         let vocabulary = self.vocabulary_for(crate::workspace::active(&ctx).as_ref());
         let transcribing = Instant::now();
         let local = match segments {
-            Some(seg) => finish_local_segments(seg, &providers[0], &audio, lang(&settings), &vocabulary).await,
+            Some(seg) => finish_local_segments(seg, &audio).await,
             None => None,
         };
         let transcribed = match local {
@@ -1330,14 +1330,12 @@ pub fn provider_name(kind: ProviderKind) -> &'static str {
 
 /// Waits for the phrases transcribed during recording, then transcribes the rest of `audio`.
 /// None when the model failed or produced no text, so the caller can fall back.
-async fn finish_local_segments(seg: std::thread::JoinHandle<Option<Live>>, p: &Provider, audio: &[i16], language: Option<String>, vocabulary: &[String]) -> Option<String> {
-    let (p, audio, vocabulary) = (p.clone(), audio.to_vec(), vocabulary.to_vec());
+async fn finish_local_segments(seg: std::thread::JoinHandle<Option<(Live, Decoder)>>, audio: &[i16]) -> Option<String> {
+    let audio = audio.to_vec();
     let text = tokio::task::spawn_blocking(move || {
-        let mut live = seg.join().ok()??;
-        let model = &p.entry.model;
-        let hotwords = crate::stt::local::hotwords_for(&p.models_dir, model, &vocabulary);
+        let (mut live, mut decoder) = seg.join().ok()??;
         live.push(audio.get(live.len()..).unwrap_or_default());
-        live.finish(&mut |a: &[i16]| crate::stt::local::decode_blocking(&p.models_dir, model, language.as_deref(), &hotwords, a)).ok()
+        live.finish(&mut |a: &[i16]| decoder.decode(a)).ok()
     })
     .await
     .ok()??;

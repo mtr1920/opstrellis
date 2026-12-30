@@ -26,7 +26,7 @@ npm test        # builds the dashboard (pretest), then vitest
 ### Unit and integration tests (`desktop/src-tauri`)
 
 ```sh
-cargo test            # unit/integration tests; the fallback test uses the real Moonshine model in /tmp/opstrellis-models (OPSTRELLIS_TEST_MODELS)
+cargo test            # unit/integration tests; the fallback and TinyASR tests use the real Moonshine Tiny and tinyasr-en-ru-uk in /tmp/opstrellis-models (OPSTRELLIS_TEST_MODELS), or are skipped
 cargo test -- --ignored deepgram_live      # live provider tests: DEEPGRAM_API_KEY, ASSEMBLYAI_API_KEY, OPENAI_API_KEY, LLM_*
 OPSTRELLIS_BENCH_DOWNLOAD=1 cargo test --release bench_local_models -- --ignored --nocapture
 cargo test --release terms_speed -- --ignored --nocapture   # cost of the tech-term pass per dictation
@@ -104,6 +104,67 @@ For how often developer terms come out exactly right, see the reproducible [deve
 | Moonshine Tiny | 22.1% | 0.018 | 1.0 s |
 | Parakeet TDT 0.6B v2 | 19.4% | 0.086 | 4.2 s |
 | Parakeet Unified 0.6B | 18.3% | 0.089 | 3.7 s |
+
+### TinyASR against the other local models
+
+Measured in December 2026 on 4 vCPUs, with each language's first 15 FLEURS test clips (about
+2.5 minutes). That is enough to tell clearly different models apart, not to rank close ones. Each
+cell is character errors / word errors. TinyASR is a 32–43 MB download, the others 60–787 MB.
+TinyASR decoded at 0.05–0.09 of real time; other runs shared the machine, so theirs isn't listed.
+
+| Was recommended | TinyASR better on both | Mixed or worse (recommendation kept) |
+|---|---|---|
+| Omnilingual 1B | bn 6.4/21.5 (9.3/30.4), te 3.4/15.3 (4.7/20.9), mr 7.7/16.5 (8.3/28.9), gu 5.3/15.2 (5.3/19.2), pa 8.8/26.8 (10.1/37.1), ur 7.1/16.9 (48.4/66.8), or 9.6/22.9 (15.5/38.3), as 9.1/26.7 (13.2/40.0) | ta 13.7/28.2 (11.6/26.1), kn 3.0/13.9 (3.3/12.6), ml 5.2/17.3 (4.9/18.2) |
+| Whisper Turbo | ar 5.4/15.9 (5.5/19.6), fa 2.4/5.0 (8.5/22.5), he 6.0/20.1 (10.0/31.8), id 2.3/6.6 (3.2/8.6), ko 3.1/12.3 (3.2/16.6), th 9.2/29.4 (14.1/60.1) | tr 2.8/8.1 (2.4/7.9), ms 3.8/9.8 (3.5/10.8) |
+| Parakeet Ultra | bg 1.1/4.5 (1.3/5.8), el 4.6/9.7 (10.8/33.0), hu 3.9/14.9 (6.2/15.2), lt 4.4/10.6 (4.7/18.8), lv 2.3/7.7 (5.8/22.5), sk 2.6/7.4 (3.1/9.7), sl 3.8/12.2 (4.4/17.2) | cs, da, de, es, et, fi, fr, hr, it, nl, pl, pt, ro, sv, uk |
+| Zipformer Vietnamese | vi 2.0/4.1 (3.9/5.5) | |
+| GigaAM v4 | | ru 1.6/5.9 (0.5/2.8) |
+
+Languages that had no recommendation, on 5 clips each: TinyASR made fewer word errors than Whisper
+Turbo in the 17 it covers and than Omnilingual 1B in the 15 it covers. It is the pick for all 18: af, am, az, be, bs,
+hy, is, ka, kk, km, ky, lo, mk, mn, my, sr, tg and uz. Lao is still rough (22% character errors).
+Norwegian (4.4/9.7) wasn't compared, and Albanian, Sinhala, Turkmen, Tatar and Bashkir were not
+tested (Kurdish: 15.4/44.8), so those have no pick.
+
+Chinese, Japanese and Cantonese keep their picks: those were not run here (SenseVoice was, but it
+writes Cantonese in simplified characters, unlike the references).
+
+English on the same clips: TinyASR en-ru-uk 3.8/6.4, Parakeet Unified 5.0/6.9, Parakeet 110M
+5.9/8.4, Moonshine Tiny 7.5/12.9. On the synthetic names clips Parakeet Unified is ahead (14.8%
+WER after rules, TinyASR 20.1%, both without a vocabulary), so it stays the English pick. Peak
+memory: TinyASR 145 MB, Moonshine Tiny 278 MB, Parakeet Unified 931 MB.
+
+Long English dictations (`bench_live_dictation`, clean, dev-speech sentences in one Kokoro and one
+Piper voice), the reason onboarding suggests TinyASR instead of Moonshine Tiny:
+
+| Model | WER after rules | Terms exact | Preview words taken back | Release → text (median / p95) | CPU while recording |
+|---|---|---|---|---|---|
+| TinyASR en-ru-uk | 19.8% | 39.1% | 23.8 per dictation | 78 / 311 ms | 0.28 s per s |
+| Moonshine Tiny | 23.9% | 41.1% | 145.2 per dictation | 269 / 393 ms | 0.13 s per s |
+
+"Detect automatically" (`OPSTRELLIS_COMPARE_AUTO=1`, 8 clips a language, seven of the models) gave the same word
+errors as setting the language, except Czech (7.3% → 34.5%), Polish (7.3% → 17.3%) and Malay
+(8.2% → 8.9%). TinyLID alone also mixes up Kazakh with Kyrgyz and the South Slavic languages, so
+their speakers should set the language; Settings lists every language of the models in use.
+
+Vocabulary strength for TinyASR (`OPSTRELLIS_HOTWORDS_SCORE`), after rules. The control clips have
+no vocabulary term in them but look-alikes such as "cloud" and "codecs", and got all 85 terms:
+
+| Strength | Names: WER, terms | Products: WER, terms | Control: WER, new mistakes |
+|---|---|---|---|
+| none | 20.1%, 26.1% | 13.3%, 41.5% | 5.0% |
+| 1.3 | 16.3%, 55.2% | 9.0%, 71.9% | 5.0%, codecs → Codex |
+| 1.6 (shipped) | 14.2%, 63.6% | 8.3%, 74.1% | 5.0%, codecs → Codex |
+| 2.0 | 13.0%, 70.3% | 8.1%, 75.6% | 5.0%, also cloud → Claude |
+| 3.0 | 10.6%, 78.8% | 8.0%, 80.0% | 6.4%, also clawed → Claude |
+
+```sh
+# <clips>: <lang>-<nn>.wav with the reference text in <lang>-<nn>.txt
+OPSTRELLIS_TEST_MODELS=<models dir> OPSTRELLIS_LANG_WAVS=<clips> [OPSTRELLIS_COMPARE=<id,id>] \
+  cargo test --release compare_models -- --ignored --nocapture
+# Every TinyASR download, checked and loaded (1.4 GB)
+cargo test --release downloads_live -- --ignored --nocapture
+```
 
 ### Measured latency (key release → text in the target app)
 
