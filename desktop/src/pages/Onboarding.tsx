@@ -5,7 +5,16 @@ import { Icon } from "../icons";
 import { Keys, PlainKeyWarning, Progress, useDialog, useModelDownloads, useSecretsInFile, type SettingsProps } from "../ui";
 import { MODELS, PROVIDERS, PermissionsInfo } from "./Settings";
 
-const DEFAULT_LOCAL = "moonshine-tiny-en";
+/** The offline model to start with: the small one that knows the language the user set, or else their
+ * system's, and as many of their other languages as possible. */
+function starterModel(models: LocalModel[], language: string): LocalModel | null {
+  const codes = (language === "auto" ? navigator.languages : [language]).map((l) => l.split("-")[0].toLowerCase());
+  const langs = codes.map((l) => (l === "nb" || l === "nn" ? "no" : l));
+  const small = models.filter((m) => m.id.startsWith("tinyasr-"));
+  const covers = (m: LocalModel) => langs.filter((l) => m.langs.includes(l)).length;
+  const best = (lang: string) => small.filter((m) => m.langs.includes(lang)).reduce<LocalModel | null>((a, m) => (a && covers(a) >= covers(m) ? a : m), null);
+  return best(langs[0]) ?? best("en") ?? models[0] ?? null;
+}
 const KEY_PROVIDERS: Exclude<ProviderKind, "local" | "cloud">[] = ["openai", "deepgram", "assemblyai", "elevenlabs", "google", "azure"];
 
 type Props = SettingsProps & { saveNow: () => Promise<void>; onClose: () => void };
@@ -69,23 +78,26 @@ export default function Onboarding({ settings, set, saveNow, onClose }: Props) {
 }
 
 function ChooseProvider({ settings, set, onReady }: SettingsProps & { onReady: () => void }) {
-  const [model, setModel] = useState<LocalModel | null>(null);
+  const [models, setModels] = useState<LocalModel[]>([]);
+  const model = starterModel(models, settings.language);
   const [provider, setProvider] = useState<(typeof KEY_PROVIDERS)[number]>("openai");
   const [key, setKey] = useState("");
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [plainKeys, loadPlainKeys] = useSecretsInFile();
 
-  const loadModel = () => api.listLocalModels().then((ms) => setModel(ms.find((m) => m.id === DEFAULT_LOCAL) ?? null), () => {});
-  useEffect(() => void loadModel(), []);
-  const progress = useModelDownloads((id, cancelled) => { if (id === DEFAULT_LOCAL && !cancelled) { loadModel(); choose({ provider: "local", model: DEFAULT_LOCAL, streaming: true }); } });
-  const p = progress[DEFAULT_LOCAL];
+  const loadModels = () => api.listLocalModels().then(setModels, () => {});
+  useEffect(() => void loadModels(), []);
+  const progress = useModelDownloads((id, cancelled) => { if (id === model?.id && !cancelled) { loadModels(); choose({ provider: "local", model: id, streaming: true }); } });
+  const p = model ? progress[model.id] : undefined;
 
-  /** Put the chosen provider first in the chain (reusing a matching entry). */
+  /** Put the chosen provider first in the chain (reusing a matching entry). A local model takes the
+   * place of ones that were never downloaded, such as the default chain's: they can't be a fallback. */
   function choose(e: Pick<SttEntry, "provider" | "model" | "streaming">, id: string = crypto.randomUUID()) {
     const existing = settings.sttChain.find((x) => x.provider === e.provider && x.model === e.model);
     const entry: SttEntry = existing ? { ...existing, enabled: true } : { id, baseUrl: null, region: null, enabled: true, ...e };
-    set("sttChain", [entry, ...settings.sttChain.filter((x) => x.id !== entry.id)]);
+    const missing = (x: SttEntry) => e.provider === "local" && x.provider === "local" && !models.some((m) => m.id === x.model && m.installed);
+    set("sttChain", [entry, ...settings.sttChain.filter((x) => x.id !== entry.id && !missing(x))]);
     setDone(`${PROVIDERS[e.provider]} is set up.`);
     onReady();
   }
@@ -110,10 +122,10 @@ function ChooseProvider({ settings, set, onReady }: SettingsProps & { onReady: (
           <h3>Private, on this computer <span className="tag">Recommended</span></h3>
           <p className="meta">{model ? `${model.name} · ${model.languages} · ${model.sizeMb} MB.` : "A small local model."} Free, works offline, nothing leaves your device.</p>
           {model?.installed
-            ? <button className="btn primary" onClick={() => choose({ provider: "local", model: DEFAULT_LOCAL, streaming: true })}>Use local model</button>
+            ? <button className="btn primary" onClick={() => choose({ provider: "local", model: model.id, streaming: true })}>Use local model</button>
             : p && !p.error
               ? <Progress value={p.total ? p.downloaded / p.total : 0} />
-              : <button className="btn primary" disabled={!model} onClick={() => api.downloadLocalModel(DEFAULT_LOCAL).catch((e) => setError(errMsg(e)))}>Download model</button>}
+              : <button className="btn primary" disabled={!model} onClick={() => model && api.downloadLocalModel(model.id).catch((e) => setError(errMsg(e)))}>Download model</button>}
           {p?.error && <div className="error">{p.error}</div>}
         </div>
         <div className="card choice">

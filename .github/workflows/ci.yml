@@ -122,13 +122,20 @@ jobs:
           done
       - run: npm ci
       - run: npm run build
-      - name: Unit tests (with the real local model for the fallback test)
+      - name: Unit tests (with real local models for the fallback and TinyASR tests)
         run: |
           mkdir -p /tmp/opstrellis-models && cd /tmp/opstrellis-models
           curl -fsSL -o moonshine.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-en-int8.tar.bz2
           echo "d5fe6ec4334fef36255b2a4010412cad4c007e33103fec62fb5d17cad88086f2  moonshine.tar.bz2" | shasum -a 256 -c -
           tar xjf moonshine.tar.bz2 && rm moonshine.tar.bz2
           touch sherpa-onnx-moonshine-tiny-en-int8/.complete
+          tiny=https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models
+          mkdir -p tinyasr-en-ru-uk
+          curl -fsSL -o tinyasr-en-ru-uk/model.tzf.gz "$tiny/en-ru-uk.tzf.gz"
+          curl -fsSL -o tinyasr-en-ru-uk/tinylid.bin.gz "$tiny/tinylid.bin.gz"
+          printf '%s\n' "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53  tinyasr-en-ru-uk/model.tzf.gz" \
+            "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876  tinyasr-en-ru-uk/tinylid.bin.gz" | shasum -a 256 -c -
+          gunzip tinyasr-en-ru-uk/*.gz && touch tinyasr-en-ru-uk/.complete
           cd "$GITHUB_WORKSPACE/desktop/src-tauri" && cargo test
       - name: Clippy (fails on likely bugs, only lists style)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets

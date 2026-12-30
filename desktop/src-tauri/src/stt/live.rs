@@ -144,14 +144,14 @@ impl Live {
             if !d.text.is_empty() {
                 self.texts.push(d.text);
             }
-            return Ok(self.texts.join(" ").trim().to_string());
+            return Ok(join(&self.texts));
         }
         if end > self.committed {
             // Nothing heard at all: decode anyway rather than trust the detector with the whole recording.
             let force = self.vad.segments().is_empty();
             self.commit(end, force, decode)?;
         }
-        Ok(self.texts.join(" ").trim().to_string())
+        Ok(join(&self.texts))
     }
 
     /// Whether pieces are cut by word timestamps.
@@ -378,8 +378,22 @@ impl Live {
 
     fn shown_text(&self) -> String {
         let live: String = self.settled.iter().chain(&self.tentative).map(|w| w.text.as_str()).collect();
-        format!("{} {}", self.texts.join(" "), live.trim()).trim().to_string()
+        join(self.texts.iter().map(String::as_str).chain([live.as_str()]))
     }
+}
+
+/// The pieces as one text: a space between them, but not between Chinese or Japanese characters.
+fn join<S: AsRef<str>>(pieces: impl IntoIterator<Item = S>) -> String {
+    let unspaced = |c: Option<char>| c.is_some_and(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ff00}'..='\u{ff9f}'));
+    let mut out = String::new();
+    for piece in pieces {
+        let piece = piece.as_ref().trim();
+        if !out.is_empty() && !piece.is_empty() && !(unspaced(out.chars().last()) && unspaced(piece.chars().next())) {
+            out.push(' ');
+        }
+        out.push_str(piece);
+    }
+    out
 }
 
 fn words_at(words: Vec<super::local::Word>, from: usize) -> impl Iterator<Item = Word> {
@@ -393,6 +407,13 @@ fn same_word(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pieces_join_with_a_space_except_in_chinese_and_japanese() {
+        assert_eq!(super::join(["One.", "", " Two"]), "One. Two");
+        assert_eq!(super::join(["今天很好。", "我们走吧", "OK", "好"]), "今天很好。我们走吧 OK 好");
+        assert_eq!(super::join(["안녕하세요.", "네"]), "안녕하세요. 네");
+    }
+
     use super::super::local::{Decoded, Word as W};
     use super::*;
 
